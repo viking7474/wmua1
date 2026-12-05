@@ -367,7 +367,7 @@ DriverVer   = 03/03/2023, 1.0.0.0
 ### 12.4. Vì sao WinRa1n không bao giờ kẹt ở bước chờ PongoOS
 
 - WinRa1n "Fix Driver" = thêm cert tự ký của `.cat` vào trust store + add-driver gói INF trên vào DriverStore (máy-wide) + ép cài lên devnode Apple hiện có (API ở mục 4.4: `DiInstallDriver`/`DriverStoreImportW`/`SetupDiSetDeviceInstallParams`).
-- Sau khi cài, Windows **tự bind libusbK** cho mọi node `05AC:4141` khi pongoOS enumerate — match theo hardware ID trong INF, **không theo cổng USB**, sống qua restart.
+- Quan sát 18/10 cho thấy package có thể tự bind libusbK cho node `05AC:4141`, nhưng đây **không phải bảo đảm trên mọi máy**. Debug 06/12/2026 xác nhận Apple `oem66.inf` 552.0.0.0 có rank `007F0001` và có thể outrank các package libusbK `00FF0001`; chỉ `pnputil /add-driver ... /install` khi đó vẫn để WINUSB/Apple hoạt động. Vì vậy cần giữ bước **force-bind devnode** như WinRa1n hoặc watcher khi DFU/PongoOS re-enumerate.
 - `myjb_ktool` chỉ Zadig thủ công (per-instance) cho 1227 — không có gói nào match 4141 → libusb không mở được node → treo `Waiting for PongoOS device (USB PID 0x4141)`. Đây là nguyên nhân gốc của lỗi "WinRa1n chạy được, myjb treo".
 - Chi tiết chữ ký: cat tự ký `CN=libusbK (winra1n_mobile_device.inf)`, thumbprint `F30612598EF2DF08196272F101AB786519C1A267`, hạn 31/12/2028; các `.sys` có chữ ký Authenticode hợp lệ (CN=Travis Lee Robinson; WdfCoInstaller: Microsoft).
 
@@ -382,7 +382,7 @@ DriverVer   = 03/03/2023, 1.0.0.0
 
 ### 12.6. Đã xác nhận khắc phục (18/10)
 
-- Trên máy flash đã chạy thành công: `Import-Certificate` (Root + TrustedPublisher) rồi
+- Trên máy flash ngày 18/10 đã chạy thành công: `Import-Certificate` (Root + TrustedPublisher) rồi
   `pnputil /add-driver .\libusbK\winra1n_mobile_device.inf /install`
   → `Published Name: oem56.inf`, package tự bind 5 instance cũ:
   `PID_4141` ×2 (SRTG `[PongoOS-2.6.2-473225d6]`, `[PongoOS-2.6.2-35c54683]`) và
@@ -392,6 +392,7 @@ DriverVer   = 03/03/2023, 1.0.0.0
   `Apple Mobile Device (DFU Mode)`. Các dòng `Status = Unknown` là instance
   phantom (thiết bị không cắm) — bình thường.
 - **`myjb_ktool.exe --legacy` chạy trọn vẹn: jailbreak lại thành công.**
+- Bổ sung 06/12/2026: trên máy có Apple driver 552, SetupAPI ghi `oem66.inf` Selected rank `007F0001`, trong khi `oem55/oem62/oem63` libusbK đều `00FF0001` và Outranked. USB Monitor A/B cũng xác nhận reconnect DFU vẫn giữ `WINUSB + oem66.inf`. Kết luận mới: package đã có trong DriverStore chưa đủ; repair phải kiểm tra **active binding** và force-bind đúng 1227/1338/4141 khi cần.
 - Đã đưa khắc phục vào mã nguồn/tài liệu repo:
   - `checkm8/ktool/openra1n.c`: khi node enumerate được nhưng `libusb_open` fail
     (driver sai) tool in hint fix một lần thay vì treo im lặng; cảnh báo đầu chương trình

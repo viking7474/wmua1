@@ -21,12 +21,18 @@ internal sealed record UsbDevice(
         "4141" => "PongoOS",
         _ => "Apple USB (unclassified)"
     };
+    internal bool RequiresLibusbK => IsApple && Kind == "Device" && Pid is "1227" or "1338" or "4141";
+    internal bool ReportsLibusbK => DriverService.Equals("libusbK", StringComparison.OrdinalIgnoreCase)
+        || (Metadata?.Provider?.Contains("libusbK", StringComparison.OrdinalIgnoreCase) ?? false)
+        || DeviceClass.Contains("libusbK", StringComparison.OrdinalIgnoreCase);
     internal string Label => $"{Vid}:{Pid} [{Mode}; {Kind}] {Name}";
     internal string Warning => Status switch
     {
         "Problem" => $"Windows PnP problem {ProblemCode?.ToString() ?? "unknown"}",
         "Not started" => "PnP node not started",
         "Started" when ProblemCode is > 0 => $"PnP problem {ProblemCode}",
+        "Started" when RequiresLibusbK && !ReportsLibusbK =>
+            $"Target mode requires libusbK; active service={DriverService}, inf={Metadata?.Inf ?? "unknown"}",
         "Started" when DriverService == "(none reported)" => "No driver service reported",
         "Started" => "",
         _ => "PnP status unavailable"

@@ -1,130 +1,136 @@
-# WinRain USB Monitor 2.1 (Windows x64)
+# WinRain USB Monitor 2.2 (Windows x64)
 
-Read-only Windows USB diagnostics, independent of the existing command-line
-application. No administrator rights are normally required. It does not change
-drivers, install certificates, open raw USB devices or run the CLI.
+Windows USB diagnostics plus an explicit, opt-in driver repair path for the
+DFU/PongoOS modes used by the existing CLI. Normal monitoring remains read-only
+and normally needs no administrator rights. Driver changes happen only after the
+user clicks a repair/watcher button, accepts the warning, and approves UAC.
 
 ## Build and download
 
-GitHub Actions -> build-checkm8 -> usb-monitor-windows job ->
-winrain-usb-monitor-windows artifact. Extract the ZIP and run
-`WinRain.UsbMonitor.exe`. The self-contained .NET 8 build requires no local
-compiler or runtime installation. CI publishes the EXE only after the self-test
-passes and prints the self-test report in the job log.
+GitHub Actions -> `build-checkm8` -> `usb-monitor-windows` job ->
+`winrain-usb-monitor-windows` artifact. Extract the ZIP and run
+`WinRain.UsbMonitor.exe`. The self-contained .NET 8 executable requires no
+local compiler or .NET installation.
 
-## Reproduce a USB disconnect/reconnect issue
+The single EXE embeds the complete signed WinRa1n/libusbK package needed by its
+INF for both amd64 and x86, the catalog, and the extracted signing certificate:
 
-1. Start USB Monitor 2.1 before connecting the device. Leave "Apple devices only"
-   selected to keep the current-device table focused.
-2. Observe VID:PID, Mode, Driver service, PnP status and Problem code during
-   ordinary USB connections. Use Refresh if necessary.
-3. Disconnect, allow the list to settle, reconnect, and repeat to reproduce
-   intermittent recognition. Do not unplug during an active device operation.
-4. When the issue appears, click "Mark issue" before changing the connection or
-   driver. This inserts a timestamped marker into the monitor timeline.
-5. If an application log is available, choose the date of its first timed entry
-   in "CLI first timestamp date (local)", then click "Import CLI log..." and
-   select the file. "Reload log" rereads the selected file and applies the chosen
-   date. Optionally select "Auto reload CLI (5s)" to reread the bounded snapshot
-   every five seconds. This is not a streaming tail. The original CLI may
-   overwrite its log at startup, so preserve a copy before restarting; automatic
-   reload replaces the displayed import rather than archiving previous runs.
-6. Review the combined timeline. To export it, check "Include CLI log in export"
-   (off by default) and then click "Export diagnostics". Review the saved report
-   for sensitive contents before sharing. Without the checkbox, only USB
-   diagnostics and monitor events are exported.
+- `libusbK/winra1n_mobile_device.inf`
+- `libusbK/winra1n_mobile_device.cat`
+- all files under `libusbK/amd64/` and `libusbK/x86/`
+- `trust/winra1n_mobile_device.cer`
 
-## Driver diagnostics (2.1)
+Apple driver files from the original WinRa1n pack are intentionally not embedded:
+this repair targets only `05AC:1227`, `05AC:1338`, and `05AC:4141` and does
+not need to replace Normal/Recovery Apple drivers. Before installation the Monitor
+checks every embedded driver resource against a pinned SHA-256 value derived from
+a fresh extraction of the workspace `WinRa1n2.1.exe`, then checks the embedded
+certificate thumbprint. CI self-test fails on any missing, extra, or hash-mismatched
+resource.
 
-Open the "Driver diagnostics" tab:
+## Recommended Windows flow
 
-- **Active drivers:** live PnP devnode properties, including active INF,
-  provider, version and driver date (UTC). Properties are read using SetupAPI;
-  unavailable values are shown as unknown, not interpreted as a missing driver.
-  The Apple-only filter changes only the view.
-- **SetupAPI history:** automatically reads the latest complete USB candidate
-  sections in Windows INF/setupapi.dev.log every ten seconds. Select a section
-  to see the historical Selected/Outranked status, INF, version/date, matching
-  hardware ID, Driver Rank and Signer Score. Use "Refresh SetupAPI" to reread.
-  Historical rankings/signatures are not a current driver-store inventory or
-  proof of a current binding or signature validity. No raw log lines, complete
-  instance identifiers or file paths are copied into this view.
-- **Compare snapshots:** capture A and B at two observed connection states.
-  The comparison matches session-local PnP node aliases and reports property
-  differences, including driver changes when both values are known. Snapshots
-  include all observed USB nodes; filters affect display only. Stale snapshots
-  cannot be captured. Captured snapshots are retained until cleared or the
-  monitor exits.
-- The main timeline reports DRIVER OBSERVATION events when known driver fields
-  change for the same PnP instance, including reappearance after removal.
-  This does not prove which physical device is present across different
-  PnP instance IDs. Unknown values are not asserted to be changes.
+1. Start USB Monitor before entering DFU.
+2. Enter DFU and open **Driver diagnostics -> Active drivers**.
+3. For `05AC:1227`, the ready state is **Started + libusbK**. If the table shows
+   `WINUSB`, an Apple INF such as `oem66.inf`, or another non-libusbK binding,
+   the status is **Driver preflight BLOCKED**.
+4. Click **Install / Repair libusbK**. The warning explains the system changes.
+   After UAC approval, an elevated copy of this same EXE:
+   - extracts the embedded package to ProgramData,
+   - verifies the embedded certificate thumbprint,
+   - adds that certificate to LocalMachine Root and TrustedPublisher if absent,
+   - imports the signed INF with `pnputil`,
+   - force-binds only present target PIDs 1227/1338/4141,
+   - re-reads PnP state and reports success/failure back to the normal UI.
+5. Before running the CLI, click **Start auto-bind watcher** and leave USB Monitor
+   open. The elevated helper ensures the package is installed, then watches only
+   those three target PIDs. If Windows re-enumerates PongoOS as `05AC:4141`
+   with the wrong driver, it force-binds libusbK. Closing the Monitor or clicking
+   **Stop watcher** stops that helper.
+6. Optionally run `myjb_ktool.exe --driver-check` first. It is a Windows-only,
+   read-only preflight and never starts exploit/boot USB I/O. Then run the CLI
+   only after the DFU row reports **Started + libusbK**. The normal CLI has its
+   own fail-closed guard as a second layer and refuses to continue if the target
+   binding or PnP status is wrong/unavailable.
+7. If anything fails, click **Mark issue**, import `myjb_ktool.log`, optionally
+   enable **Include CLI log in export**, and export diagnostics.
 
-The diagnostic export includes active driver properties, sanitized historical
-SetupAPI candidate data, saved snapshots A/B and their comparison. SetupAPI
-history reads at most the final 4 MiB, retaining up to 100 completed USB install
-sections containing candidate records (up to 100 candidates per section).
-Incomplete sections and unrecognized formats are omitted. A failed history
-read retains the previous results and marks them stale. A missing historical
-record is not proof that Windows did not consider a driver. No configuration,
-driver ranking policy, signature setting or driver installation is changed.
+The repair buttons do not target Normal mode `05AC:12A8` or Recovery
+`05AC:1281`.
 
-## Reading the table
+## Driver action security / scope
 
-- Mode labels are based on observed VID/PID. Unknown Apple IDs are explicitly
-  unclassified; the label does not prove the device's internal state.
-- Node ID (N001, etc.) is a session-local alias for a Windows PnP instance.
-  Multiple identical VID/PID nodes remain separate. Aliases are not serial
-  numbers or physical-device identities across different modes.
-- First seen is the time of the first successful snapshot that observed this
-  node in its current observed interval; it is not the exact physical attachment
-  time. Hover over the cell for the date and offset.
-- Problem / Not started / Unavailable: review the Windows PnP status, driver
-  service, class and problem code. A missing service name is informational.
-- Started: Windows reports a started PnP node. This is not proof that an
-  application can open the device or that the interface is available.
-- STALE: a failed scan retained the last good snapshot. This is not a removal.
-  Observation start times reset after a scan gap because continuity is unknown.
-- The Apple-only filter affects the table, not the captured events or export.
+The driver package uses a self-signed catalog certificate. Adding a certificate
+to LocalMachine Root / TrustedPublisher changes machine trust configuration, so
+the UI always requires an explicit confirmation and Windows UAC. There is no
+automatic silent repair when the Monitor starts.
 
-## Reading the timeline
+The repair helper is the same signed/build artifact as the Monitor, launched
+with an internal helper argument. It accepts no arbitrary hardware ID: only
+Apple USB PIDs 1227, 1338 and 4141 are allowed by the implementation. The driver
+files are extracted without modifying their bytes so the original catalog can
+verify the package.
 
-- BASELINE: node was present on the first successful scan (not a new attachment).
-- ARRIVED / REMOVED: node appeared/disappeared between successful snapshots.
-- CHANGED: observed PnP properties changed.
-- APPLE MODES: change of the observed set of Apple VID/PID modes. This does not
-  infer that two distinct nodes represent the same physical device.
-- Windows device-change notifications: generic signals, debounced and counted;
-  not attributed to a particular device.
-- MARK: manual issue marker.
-- MONITOR: scan errors/recovery and monitor messages.
-- CLI: imported log records. The CLI format provides only HH:mm:ss, so the
-  selected first timestamp date and this Windows machine's local time zone are
-  used for alignment. A backward jump greater than 12 hours is treated as an
-  inferred midnight. Other backward clock changes make subsequent timestamps
-  uncertain. Lines without reliable timestamps are listed separately, not given
-  invented times. CLI precision is seconds, monitor precision is milliseconds;
-  ordering within a CLI second cannot be established reliably.
+The older repository scripts `tools/fix_driver.cmd` and
+`tools/force_driver_bind.ps1` remain as troubleshooting fallbacks, but they are
+not required for the normal 2.2 UI workflow.
 
-Windows device-change notifications request a debounced scan (300 ms), with a
-2-second polling fallback. The monitor logs observed state, not every physical
-USB event: very brief changes can occur between scans.
+## Active drivers
+
+The **Active drivers** tab shows the current PnP devnode properties:
+
+- VID:PID and detected mode
+- driver service
+- active INF
+- provider and version
+- driver date
+- PnP status and problem code
+
+For target modes 1227/1338/4141, a Started node that does not report libusbK is
+also highlighted as a driver warning. Started by itself does not prove the CLI
+can use the device.
+
+## SetupAPI history
+
+The **SetupAPI history** tab reads completed candidate-selection sections from
+Windows `INF/setupapi.dev.log` every ten seconds. It shows historical
+Selected/Outranked status, INF, version/date, matching hardware ID, Driver Rank,
+and Signer Score.
+
+This is historical evidence, not a live driver-store ranking. A missing section
+is not proof that Windows did not consider a package. Raw instance identifiers,
+serial-like suffixes and complete file paths are not copied into the report.
+
+## Compare snapshots
+
+Capture snapshot A and B at two stable observed states. Comparison uses
+session-local PnP node aliases and reports changes in known properties including
+driver service, INF, provider, version and date. Unknown values are not treated
+as driver changes.
+
+## CLI log timeline
+
+Choose the local date of the first CLI timestamp and import `myjb_ktool.log`.
+Optional **Auto reload CLI (5s)** rereads a bounded snapshot; it is not a
+streaming tail. The CLI log has second precision while Monitor PnP events use
+milliseconds, so ordering inside the same CLI second cannot be proven.
 
 ## Bounds and privacy
 
-The monitor retains up to 1000 recent events. CLI import reads a bounded snapshot
-of up to 8 MiB and retains the newest 1500 complete lines. A trailing incomplete
-line is omitted, and import failures preserve the previous import. The export
-omits full PnP instance IDs, but device names and timestamps may still be
-sensitive. Imported application log lines are kept verbatim, can contain
-additional private information, and are excluded from export unless selected.
+- Monitor history: newest 1000 events.
+- CLI import: at most 8 MiB, newest 1500 complete lines.
+- SetupAPI history: recent bounded log content, up to 100 completed USB candidate
+  sections and up to 100 candidates per retained section.
+- Full PnP instance IDs are omitted from exports.
+- Imported CLI log lines can contain additional private data and are excluded
+  from export unless **Include CLI log in export** is selected.
 
 ## Verification
 
-The CI self-test checks mode labels, PnP warning states, baseline, disconnect,
-reconnect, multiple identical VID/PID nodes, observation timing after scan gaps,
-log timestamp parsing, midnight inference, clock ambiguity, partial log handling,
-bounded import, timeline ordering, driver metadata comparisons, reappearance,
-A/B snapshot comparison, sanitized complete-section SetupAPI parsing and a
-read-only SetupAPI enumeration smoke test. Physical
-USB behavior still requires testing on the actual Windows machine.
+The GitHub Actions self-test covers mode labels, PnP warnings, disconnect /
+reconnect tracking, driver metadata/diffs, A/B snapshots, SetupAPI parser
+sanitization, CLI timestamp parsing, embedded driver resource completeness,
+pinned SHA-256 verification of all embedded driver resources, certificate
+thumbprint verification, and a read-only SetupAPI enumeration smoke test. It does not install a driver in CI and does not replace physical USB
+testing on the target Windows machine.

@@ -1,0 +1,22 @@
+WinRain USB Monitor embedded driver bundle
+
+Source in this repository:
+- Extracted without modification from the driver pack embedded in WinRa1n 2.1
+  using tools/extract_driver_kit.ps1.
+- The INF header identifies the package as libusbK and states GNU LGPL.
+- Repository attribution: libwdi / libusbK.
+
+Included in the Monitor bundle:
+- libusbK/winra1n_mobile_device.inf
+- libusbK/winra1n_mobile_device.cat
+- libusbK/amd64/*
+- libusbK/x86/*
+- trust/winra1n_mobile_device.cer
+
+Not included:
+- The Apple driver directory from the original WinRa1n pack. The Monitor repair
+  path intentionally targets only USB\VID_05AC&PID_1227, PID_1338 and PID_4141
+  and does not need Apple driver files.
+
+The driver package/catalog bytes must remain unchanged. The Monitor verifies the
+embedded certificate thumbprint before adding it to LocalMachine trust stores.

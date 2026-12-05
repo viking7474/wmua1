@@ -9,6 +9,9 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (DriverRepair.TryHandleHelperArgs(args, out int helperExitCode))
+            return helperExitCode;
+
         if (args.Contains("--self-test", StringComparer.Ordinal))
         {
             int result = 0;
@@ -16,7 +19,7 @@ internal static class Program
             try
             {
                 SelfTest();
-                report = "PASS: mode labels, PnP observations, driver metadata/diffs, snapshots, SetupAPI history parser, CLI timeline and SetupAPI smoke test.";
+                report = "PASS: mode labels, PnP observations, driver metadata/diffs, snapshots, embedded driver bundle, SetupAPI history parser, CLI timeline and SetupAPI smoke test.";
             }
             catch (Exception ex)
             {
@@ -40,14 +43,29 @@ internal static class Program
     private static void SelfTest()
     {
         var sample = new UsbDevice(@"USB\VID_05AC&PID_1227\test", "05AC", "1227",
-            "Test device", "testdriver", "USB", "Started", 0);
+            "Test device", "libusbK", "libusbK devices", "Started", 0,
+            new DriverMetadata("oem-test.inf", "libusbK", "3.1.0.0", "2024-01-01"));
         var pongo = sample with { InstanceId = @"USB\VID_05AC&PID_4141\test", Pid = "4141" };
         var recovery = sample with { Pid = "1281" };
         Require(sample.Mode == "DFU" && pongo.Mode == "PongoOS" && recovery.Mode == "Recovery", "mode labels");
         Require((sample with { Pid = "0000" }).Mode == "Apple USB (unclassified)", "unknown Apple ID");
         Require((sample with { Vid = "1234" }).Mode == "Other USB", "non-Apple ID");
         var problem = sample with { Status = "Problem", ProblemCode = 10 };
+        var winusb = sample with
+        {
+            DriverService = "WINUSB",
+            DeviceClass = "USBDevice",
+            Metadata = new DriverMetadata("oem66.inf", "Apple, Inc.", "552.0.0.0", "2025-04-25")
+        };
+        var interfaceNode = winusb with { InstanceId = @"USB\VID_05AC&PID_1227&MI_00\test" };
         Require(problem.Warning.Contains("10") && sample.Warning.Length == 0, "PnP warnings");
+        Require(winusb.Warning.Contains("requires libusbK") && winusb.RequiresLibusbK, "target driver warning");
+        Require(!interfaceNode.RequiresLibusbK, "interface nodes are not repair targets");
+        var readyAssessment = DriverRepair.Assess(new[] { new UsbObservation(sample, "N001", DateTimeOffset.UtcNow) });
+        var blockedAssessment = DriverRepair.Assess(new[] { new UsbObservation(winusb, "N001", DateTimeOffset.UtcNow) });
+        Require(readyAssessment.HasTarget && readyAssessment.Ready, "libusbK preflight ready");
+        Require(blockedAssessment.HasTarget && !blockedAssessment.Ready
+            && blockedAssessment.Summary.Contains("BLOCKED"), "WINUSB preflight blocked");
 
         static Dictionary<string, UsbDevice> Snapshot(params UsbDevice[] devices) =>
             devices.ToDictionary(item => item.InstanceId, StringComparer.OrdinalIgnoreCase);
@@ -103,6 +121,7 @@ internal static class Program
             capped.Entries.Count == CliLogReader.MaxLines, "bounded import");
 
         DriverDiagnosticsSelfTest.Run();
+        DriverRepair.BundleSelfTest();
 
         // Smoke test: read-only SetupAPI enumeration, no phone required.
         _ = UsbInventory.Read();
@@ -171,7 +190,7 @@ internal sealed class MonitorForm : Form
 
     internal MonitorForm()
     {
-        Text = "WinRain USB Monitor 2.1";
+        Text = "WinRain USB Monitor 2.2";
         MinimumSize = new Size(980, 600);
         Size = new Size(1370, 850);
         StartPosition = FormStartPosition.CenterScreen;
@@ -235,7 +254,7 @@ internal sealed class MonitorForm : Form
 
         _summary.Text = "Waiting for first Windows PnP scan...";
         _warnings.Text = "First seen is the monitor's observation time, not the actual attachment time.";
-        _scanStatus.Text = "Read-only monitor | PnP presence is not a libusb access test.";
+        _scanStatus.Text = "PnP monitoring is read-only; driver changes require explicit UAC buttons in Driver diagnostics.";
         _importStatus.Text = "No CLI log imported. Choose the local date of its first timestamp before importing.";
         _timelineTitle.Text = "Connection timeline (all USB nodes)";
         _refresh.Click += async (_, _) => await ScanAsync();
@@ -246,6 +265,11 @@ internal sealed class MonitorForm : Form
             RenderTimeline();
         };
         _export.Click += (_, _) => Export();
+        _drivers.DiagnosticEvent += message =>
+        {
+            Append(message, "DRIVER");
+            RenderTimeline();
+        };
         _appleOnly.CheckedChanged += (_, _) => Render();
         _import.Click += async (_, _) => await ImportAsync();
         _reload.Click += async (_, _) => { if (_cliPath is { } path) await LoadCliAsync(path); };
@@ -422,7 +446,7 @@ internal sealed class MonitorForm : Form
         string time = _lastSuccess?.ToString("HH:mm:ss.fff") ?? "never";
         _scanStatus.Text = _scanFailed
             ? $"Scan failed | Last successful scan: {time} | See timeline"
-            : $"Last scan: {time} ({_scanMs} ms) | Read-only PnP status | First seen = observation time";
+            : $"Last scan: {time} ({_scanMs} ms) | PnP monitoring read-only | First seen = observation time";
     }
 
     private void Append(string message, string source, DateTimeOffset? time = null)
@@ -516,7 +540,7 @@ internal sealed class MonitorForm : Form
         try
         {
             var report = new StringBuilder();
-            report.AppendLine("WinRain USB Monitor 2.1 - read-only Windows PnP diagnostics");
+            report.AppendLine("WinRain USB Monitor 2.2 - Windows USB diagnostics (read-only by default; driver changes require explicit UAC action)");
             report.AppendLine($"Exported: {DateTimeOffset.Now:O}");
             report.AppendLine($"Local time zone: {TimeZoneInfo.Local.Id}");
             report.AppendLine($"Windows version: {Environment.OSVersion.VersionString}");

@@ -6,7 +6,16 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>WinRain.UsbMonitor</AssemblyName>
-    <Version>2.1.0</Version>
+    <Version>2.2.0</Version>
     <RootNamespace>WinRain.UsbMonitor</RootNamespace>
   </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="DriverBundle\libusbK\**\*">
+      <LogicalName>WinRain.DriverBundle/libusbK/%(RecursiveDir)%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="DriverBundle\trust\winra1n_mobile_device.cer">
+      <LogicalName>WinRain.DriverBundle/trust/winra1n_mobile_device.cer</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
 </Project>

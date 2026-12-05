@@ -1,9 +1,9 @@
 @echo off
 setlocal EnableExtensions
-rem fix_driver.cmd - Install the winra1n_mobile_device (libusbK) driver package.
-rem After install, Windows auto-binds libusbK to USB\VID_05AC&PID_1227 (DFU),
-rem PID_1338 and PID_4141 (PongoOS) on every enumeration: no Zadig needed,
-rem binding survives reboots and USB port changes.
+rem fix_driver.cmd - Install the winra1n_mobile_device (libusbK) package and
+rem force-bind it to any currently present supported DFU/PongoOS devnode.
+rem Package installation alone is not enough when a higher-ranked Apple driver
+rem is already selected. The force-bind step mirrors the missing WinRa1n behavior.
 rem Needs the kit produced by: tools\extract_driver_kit.ps1
 rem Usage:  fix_driver.cmd [kit_dir]
 
@@ -45,10 +45,15 @@ certutil -addstore -f Root "%KIT%\trust\winra1n_mobile_device.cer" || goto :fail
 certutil -addstore -f TrustedPublisher "%KIT%\trust\winra1n_mobile_device.cer" || goto :fail
 pnputil /add-driver "%KIT%\libusbK\winra1n_mobile_device.inf" /install || goto :fail
 
+echo [fix_driver] force-binding libusbK to any present 1227/1338/4141 node...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0force_driver_bind.ps1" -Inf "%KIT%\libusbK\winra1n_mobile_device.inf" || goto :fail
+
 echo.
-echo [fix_driver] done. Replug the iPhone / re-enter DFU, then run myjb_ktool.exe
+echo [fix_driver] done. The currently present target node should now report libusbK.
+echo [fix_driver] For the DFU -> PongoOS transition, keep this watcher running in an elevated console:
+echo   powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0force_driver_bind.ps1" -Inf "%KIT%\libusbK\winra1n_mobile_device.inf" -Watch
 echo Verify (PowerShell):
-echo   Get-PnpDevice ^| Where-Object { $_.InstanceId -match 'VID_05AC' } ^| Format-Table Status,Class,FriendlyName,InstanceId -AutoSize
+echo   Get-PnpDevice -PresentOnly ^| Where-Object { $_.InstanceId -match 'VID_05AC^&PID_(1227^|1338^|4141)' } ^| Format-Table Status,Class,FriendlyName -AutoSize
 pause
 exit /b 0
 

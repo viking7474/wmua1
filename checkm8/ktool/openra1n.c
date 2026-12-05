@@ -29,6 +29,9 @@
 
 #if defined(_WIN32) || defined(WIN32)
 #	include <windows.h>
+#	include <setupapi.h>
+#	include <devpkey.h>
+#	include <cfgmgr32.h>
 #endif
 
 #include <common/log.h>
@@ -224,12 +227,249 @@ open_device_by_vid_pid(usb_handle_t *handle, bool *fail_logged) {
 }
 
 #ifdef _WIN32
+static bool windows_driver_guard_blocked;
+
+typedef struct {
+	bool found;
+	bool status_available;
+	ULONG status_flags;
+	ULONG problem_code;
+	char service[128];
+	char inf[260];
+	char provider[256];
+	char dev_class[128];
+	char name[256];
+} windows_usb_driver_info_t;
+
 static void
 print_windows_driver_hint(void) {
-	LOG_WARN("Windows driver hint: the USB device is visible but libusb cannot open it -- the wrong driver is bound (Apple usbaapl64, or none)");
-	LOG_WARN("One-time fix (Administrator), from the repo:  tools\\fix_driver.cmd");
-	LOG_WARN("  -> installs the winra1n_mobile_device/libusbK package; Windows then auto-binds libusbK to 05AC:1227/4141 on every enumeration (no Zadig, survives reboots and port changes)");
-	LOG_WARN("Manual:  pnputil /add-driver \"<driver_kit>\\libusbK\\winra1n_mobile_device.inf\" /install   (kit: tools\\extract_driver_kit.ps1; fallback: Zadig -> Replace Driver -> libusbK)");
+	LOG_WARN("Windows driver hint: DFU/PongoOS must use libusbK. Open WinRain USB Monitor -> Driver diagnostics -> Install / Repair libusbK (or Start auto-bind watcher)");
+	LOG_WARN("Fallback from the repo: tools\\fix_driver.cmd; manual fallback: Zadig -> Replace Driver -> libusbK");
+}
+
+static void
+windows_read_reg_property(HDEVINFO set, SP_DEVINFO_DATA *data, DWORD prop, char *out, size_t out_sz) {
+	DWORD type = 0, required = 0;
+
+	if(out_sz == 0) return;
+	out[0] = '\0';
+	if(SetupDiGetDeviceRegistryPropertyA(set, data, prop, &type, (PBYTE)out,
+			(DWORD)out_sz, &required)) {
+		out[out_sz - 1] = '\0';
+	}
+}
+
+static void
+windows_read_dev_property(HDEVINFO set, SP_DEVINFO_DATA *data, const DEVPROPKEY *key,
+		char *out, size_t out_sz) {
+	WCHAR wide[512];
+	DEVPROPTYPE type = 0;
+	DWORD required = 0;
+
+	if(out_sz == 0) return;
+	out[0] = '\0';
+	if(!SetupDiGetDevicePropertyW(set, data, key, &type, (PBYTE)wide,
+			(DWORD)sizeof(wide), &required, 0)) {
+		return;
+	}
+	if(type != DEVPROP_TYPE_STRING) return;
+	if(WideCharToMultiByte(CP_UTF8, 0, wide, -1, out, (int)out_sz, NULL, NULL) == 0) {
+		out[0] = '\0';
+	}
+	out[out_sz - 1] = '\0';
+}
+
+static bool
+windows_get_usb_driver_info(uint16_t pid, windows_usb_driver_info_t *info) {
+	HDEVINFO set;
+	SP_DEVINFO_DATA data;
+	char prefix[32], instance_id[1024];
+	DWORD index;
+	bool found = false;
+
+	memset(info, 0, sizeof(*info));
+	snprintf(prefix, sizeof(prefix), "USB\\VID_05AC&PID_%04X", (unsigned)pid);
+	set = SetupDiGetClassDevsA(NULL, "USB", NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+	if(set == INVALID_HANDLE_VALUE) return false;
+
+	for(index = 0; ; ++index) {
+		memset(&data, 0, sizeof(data));
+		data.cbSize = sizeof(data);
+		if(!SetupDiEnumDeviceInfo(set, index, &data)) {
+			if(GetLastError() == ERROR_NO_MORE_ITEMS) break;
+			continue;
+		}
+		if(!SetupDiGetDeviceInstanceIdA(set, &data, instance_id, sizeof(instance_id), NULL)) {
+			continue;
+		}
+		if(_strnicmp(instance_id, prefix, strlen(prefix)) != 0) {
+			continue;
+		}
+		/* The INF targets the physical/root USB node. Composite interfaces
+		 * can legitimately use another class driver and must not decide the
+		 * exploit preflight result. */
+		if(strstr(instance_id, "&MI_") != NULL || strstr(instance_id, "&mi_") != NULL) {
+			continue;
+		}
+
+		info->found = true;
+		if(CM_Get_DevNode_Status(&info->status_flags, &info->problem_code, data.DevInst, 0) == CR_SUCCESS) {
+			info->status_available = true;
+		}
+		windows_read_reg_property(set, &data, SPDRP_SERVICE, info->service, sizeof(info->service));
+		windows_read_reg_property(set, &data, SPDRP_CLASS, info->dev_class, sizeof(info->dev_class));
+		windows_read_reg_property(set, &data, SPDRP_FRIENDLYNAME, info->name, sizeof(info->name));
+		if(info->name[0] == '\0') {
+			windows_read_reg_property(set, &data, SPDRP_DEVICEDESC, info->name, sizeof(info->name));
+		}
+		windows_read_dev_property(set, &data, &DEVPKEY_Device_DriverInfPath, info->inf, sizeof(info->inf));
+		windows_read_dev_property(set, &data, &DEVPKEY_Device_DriverProvider, info->provider, sizeof(info->provider));
+		found = true;
+		break;
+	}
+	SetupDiDestroyDeviceInfoList(set);
+	return found;
+}
+
+static bool
+windows_driver_reports_libusbk(const windows_usb_driver_info_t *info) {
+	return _stricmp(info->service, "libusbK") == 0
+		|| strstr(info->provider, "libusbK") != NULL
+		|| strstr(info->provider, "libusbk") != NULL
+		|| strstr(info->dev_class, "libusbK") != NULL
+		|| strstr(info->dev_class, "libusbk") != NULL;
+}
+
+static bool
+windows_pnp_reports_started(const windows_usb_driver_info_t *info) {
+	/* Preflight is intentionally fail-closed: if Windows cannot report PnP
+	 * status, do not treat the target as safe for exploit/boot USB I/O. */
+	return info->status_available
+		&& (info->status_flags & DN_STARTED) != 0
+		&& info->problem_code == 0;
+}
+
+static void
+windows_log_driver_info(uint16_t pid, const char *phase, const windows_usb_driver_info_t *info) {
+	LOG_INFO("Windows driver preflight (%s, 05AC:%04X): service=%s, inf=%s, provider=%s, class=%s, PnP=%s, problem=%lu, device=%s",
+		phase, (unsigned)pid,
+		info->service[0] ? info->service : "(unknown)",
+		info->inf[0] ? info->inf : "(unknown)",
+		info->provider[0] ? info->provider : "(unknown)",
+		info->dev_class[0] ? info->dev_class : "(unknown)",
+		info->status_available ? (((info->status_flags & DN_STARTED) != 0) ? "Started" : "Not started") : "(unknown)",
+		(unsigned long)(info->status_available ? info->problem_code : 0),
+		info->name[0] ? info->name : "(unknown)");
+}
+
+static bool
+windows_require_libusbk_if_present(uint16_t pid, const char *phase) {
+	windows_usb_driver_info_t info;
+
+	if(!windows_get_usb_driver_info(pid, &info) || !info.found) {
+		return true;
+	}
+	windows_log_driver_info(pid, phase, &info);
+	if(windows_driver_reports_libusbk(&info) && windows_pnp_reports_started(&info)) {
+		return true;
+	}
+
+	windows_driver_guard_blocked = true;
+	if(!windows_driver_reports_libusbk(&info)) {
+		LOG_ERROR("Windows driver BLOCKED (%s): 05AC:%04X is not bound to libusbK (active service=%s, inf=%s, provider=%s). Refusing USB exploit/boot I/O.",
+			phase, (unsigned)pid,
+			info.service[0] ? info.service : "(unknown)",
+			info.inf[0] ? info.inf : "(unknown)",
+			info.provider[0] ? info.provider : "(unknown)");
+		print_windows_driver_hint();
+	} else {
+		LOG_ERROR("Windows PnP BLOCKED (%s): libusbK is selected for 05AC:%04X but the devnode is not Started/problem-free (problem=%lu). Refusing USB exploit/boot I/O.",
+			phase, (unsigned)pid, (unsigned long)info.problem_code);
+	}
+	return false;
+}
+
+static bool
+windows_validate_target_binding(uint16_t pid) {
+	windows_usb_driver_info_t info;
+	unsigned i;
+	bool pongo = pid == PONGO_MODE_PID;
+
+	if(!windows_get_usb_driver_info(pid, &info) || !info.found) {
+		return true;
+	}
+	if(windows_driver_reports_libusbk(&info) && windows_pnp_reports_started(&info)) {
+		windows_log_driver_info(pid, "target binding check", &info);
+		return true;
+	}
+
+	windows_log_driver_info(pid,
+		pongo ? "PongoOS appeared but driver/PnP is not ready" : "DFU appeared but driver/PnP is not ready",
+		&info);
+	if(!pongo) {
+		windows_driver_guard_blocked = true;
+		if(!windows_driver_reports_libusbk(&info)) {
+			LOG_ERROR("DFU driver is not libusbK; stopping before exploit stages start.");
+			print_windows_driver_hint();
+		} else {
+			LOG_ERROR("DFU reports libusbK but the Windows PnP node is not Started/problem-free; stopping before exploit stages start.");
+		}
+		return false;
+	}
+
+	LOG_WARN("PongoOS driver/PnP is not ready. Waiting up to 5 seconds for WinRain USB Monitor auto-bind watcher / Windows re-enumeration...");
+	for(i = 0; i < 50; ++i) {
+		Sleep(100);
+		if(windows_get_usb_driver_info(pid, &info) && info.found
+				&& windows_driver_reports_libusbk(&info) && windows_pnp_reports_started(&info)) {
+			windows_log_driver_info(pid, "PongoOS binding/PnP corrected", &info);
+			LOG_INFO("PongoOS now reports Started + libusbK; continuing.");
+			return true;
+		}
+	}
+	windows_driver_guard_blocked = true;
+	LOG_ERROR("PongoOS did not reach Started + libusbK within 5 seconds; stopping instead of hanging.");
+	print_windows_driver_hint();
+	return false;
+}
+
+static int
+windows_driver_check_only(void) {
+	static const uint16_t target_pids[] = { DFU_MODE_PID, 0x1338, PONGO_MODE_PID };
+	bool any = false, ready = true;
+	size_t i;
+
+	for(i = 0; i < sizeof(target_pids) / sizeof(target_pids[0]); ++i) {
+		windows_usb_driver_info_t info;
+		uint16_t pid = target_pids[i];
+
+		if(!windows_get_usb_driver_info(pid, &info) || !info.found) {
+			continue;
+		}
+		any = true;
+		windows_log_driver_info(pid, "driver-check", &info);
+		if(!windows_driver_reports_libusbk(&info) || !windows_pnp_reports_started(&info)) {
+			ready = false;
+			LOG_ERROR("Driver check BLOCKED for 05AC:%04X: expected Started + libusbK; service=%s, inf=%s, provider=%s, PnP=%s, problem=%lu",
+				(unsigned)pid,
+				info.service[0] ? info.service : "(unknown)",
+				info.inf[0] ? info.inf : "(unknown)",
+				info.provider[0] ? info.provider : "(unknown)",
+				info.status_available ? (((info.status_flags & DN_STARTED) != 0) ? "Started" : "Not started") : "Unavailable",
+				(unsigned long)(info.status_available ? info.problem_code : 0));
+		}
+	}
+
+	if(!any) {
+		LOG_WARN("Driver check: no present target node found (05AC:1227/1338/4141). No exploit/boot I/O was attempted.");
+		return 2;
+	}
+	if(!ready) {
+		print_windows_driver_hint();
+		return 3;
+	}
+	LOG_INFO("Driver check READY: all present target nodes report Started + libusbK. No exploit/boot I/O was attempted.");
+	return 0;
 }
 #endif
 
@@ -281,13 +521,48 @@ wait_usb_handle(usb_handle_t *handle, usb_check_cb_t usb_check_cb, void *arg) {
 	{
 		bool open_logged = false, open_fail_logged = false, cfg_fail_logged = false, recovery_logged = false;
 #ifdef _WIN32
-		bool driver_hint_shown = false;
+		bool driver_binding_checked = false;
 #endif
 		unsigned tick = 0;
 		int last_seen_pid = -1;
 
 		for(;;) {
+#ifdef _WIN32
+			/* If Windows already sees the target, validate the active binding
+			 * before libusb_open/configuration. This prevents exploit/boot USB
+			 * I/O from starting on an Apple/WINUSB binding even if libusb can
+			 * technically open that devnode. */
+			if(!driver_binding_checked) {
+				windows_usb_driver_info_t pnp_info;
+				if(windows_get_usb_driver_info(handle->pid, &pnp_info) && pnp_info.found) {
+					driver_binding_checked = true;
+					if(!windows_validate_target_binding(handle->pid)) {
+						return false;
+					}
+				}
+			}
+#endif
 			if((handle->device = open_device_by_vid_pid(handle, &open_fail_logged)) != NULL) {
+#ifdef _WIN32
+				/* Close and fail rather than configure/use a just-opened target
+				 * whose Windows PnP binding was not conclusively preflighted. */
+				if(!driver_binding_checked) {
+					windows_usb_driver_info_t pnp_info;
+					if(!windows_get_usb_driver_info(handle->pid, &pnp_info) || !pnp_info.found) {
+						windows_driver_guard_blocked = true;
+						LOG_ERROR("Windows driver guard BLOCKED: libusb opened 05AC:%04X but its physical PnP driver state could not be confirmed. Refusing configuration/exploit/boot I/O.", (unsigned)handle->pid);
+						libusb_close(handle->device);
+						handle->device = NULL;
+						return false;
+					}
+					driver_binding_checked = true;
+					if(!windows_validate_target_binding(handle->pid)) {
+						libusb_close(handle->device);
+						handle->device = NULL;
+						return false;
+					}
+				}
+#endif
 				if(!open_logged) {
 					open_logged = true;
 					LOG_INFO("USB device opened (VID 0x%04X PID 0x%04X)", handle->vid, handle->pid);
@@ -305,11 +580,29 @@ wait_usb_handle(usb_handle_t *handle, usb_check_cb_t usb_check_cb, void *arg) {
 			}
 			++tick;
 #ifdef _WIN32
-			/* Node enumerated but libusb_open keeps failing: wrong driver bound.
-			 * Surface the fix once instead of spinning silently (tick ~= 5ms). */
-			if(open_fail_logged && !driver_hint_shown && tick >= 1000) {
-				driver_hint_shown = true;
-				print_windows_driver_hint();
+			/* A matching USB node exists but libusb_open failed. Check the
+			 * actual Windows binding immediately instead of blindly spinning.
+			 * PongoOS gets a short grace period for USB Monitor auto-bind. */
+			if(open_fail_logged && !driver_binding_checked) {
+				windows_usb_driver_info_t pnp_info;
+				if(windows_get_usb_driver_info(handle->pid, &pnp_info) && pnp_info.found) {
+					driver_binding_checked = true;
+					if(!windows_validate_target_binding(handle->pid)) {
+						return false;
+					}
+				}
+			}
+			/* Windows PnP can see a target even when libusb cannot enumerate
+			 * or open it. Check PnP directly so that state never becomes an
+			 * infinite "waiting for device" loop. */
+			if(!driver_binding_checked && (tick % 40) == 0) {
+				windows_usb_driver_info_t pnp_info;
+				if(windows_get_usb_driver_info(handle->pid, &pnp_info) && pnp_info.found) {
+					driver_binding_checked = true;
+					if(!windows_validate_target_binding(handle->pid)) {
+						return false;
+					}
+				}
 			}
 #endif
 			if((tick % 20) == 0) {
@@ -1187,16 +1480,24 @@ static void compress_pongo(void *out, size_t *out_len) {
 	*out_len = LZ4_compress_HC(payloads_Pongo_bin, out, len, out_len_, LZ4HC_CLEVEL_MAX);
 }
 
-static void checkm8_boot_pongo(usb_handle_t *handle) {
+static bool checkm8_boot_pongo(usb_handle_t *handle) {
 	transfer_ret_t transfer_ret;
 	LOG_INFO("Booting pongoOS");
     void *out = malloc(payloads_pongoOS_shellcode_bin_len);
+    if(out == NULL) {
+		LOG_ERROR("Could not allocate PongoOS upload buffer");
+		return false;
+	}
     memcpy(out, payloads_pongoOS_shellcode_bin, payloads_pongoOS_shellcode_bin_len);
     size_t out_len = payloads_pongoOS_shellcode_bin_len;
 	LOG_DEBUG("Reconnecting to device");
 	init_usb_handle(handle, APPLE_VID, DFU_MODE_PID);
 	LOG_DEBUG("Waiting for device to be ready");
-	wait_usb_handle(handle, NULL, NULL);
+	if(!wait_usb_handle(handle, NULL, NULL)) {
+		LOG_ERROR("Could not reopen DFU device for PongoOS upload (see driver/preflight error above)");
+		free(out);
+		return false;
+	}
 	{
         size_t len = 0;
         size_t size;
@@ -1216,7 +1517,9 @@ static void checkm8_boot_pongo(usb_handle_t *handle) {
         }
 	}
 	send_usb_control_request_no_data(handle, 0x21, 4, 0, 0, 0, NULL);
+	free(out);
 	LOG_DEBUG("pongoOS sent, should be booting");
+	return true;
 }
 
 static bool
@@ -1428,7 +1731,10 @@ static bool
 pongo_wait_and_claim(usb_handle_t *handle) {
 	LOG_INFO("Waiting for PongoOS device (USB PID 0x4141)");
 	init_usb_handle(handle, APPLE_VID, PONGO_MODE_PID);
-	wait_usb_handle(handle, NULL, NULL);
+	if(!wait_usb_handle(handle, NULL, NULL)) {
+		LOG_ERROR("PongoOS USB connection failed before interface claim (see driver/preflight error above)");
+		return false;
+	}
 
 #ifdef HAVE_LIBUSB
 	/* Required before any bulk I/O on Windows: libusb matches the endpoint
@@ -1535,7 +1841,7 @@ pause_if_own_console(void) {
 #endif
 
 int main(int argc, char **argv) {
-	bool legacy_mode = false, verbose_boot = false;
+	bool legacy_mode = false, verbose_boot = false, driver_check_mode = false;
 	int i;
 
 	for(i = 1; i < argc; ++i) {
@@ -1544,11 +1850,14 @@ int main(int argc, char **argv) {
 		} else if(!strcmp(argv[i], "--legacy-verbose") || !strcmp(argv[i], "-L")) {
 			legacy_mode = true;
 			verbose_boot = true;
+		} else if(!strcmp(argv[i], "--driver-check")) {
+			driver_check_mode = true;
 		} else {
-			printf("usage: %s [--legacy|-l] [--legacy-verbose|-L]\n", argv[0]);
+			printf("usage: %s [--legacy|-l] [--legacy-verbose|-L] [--driver-check]\n", argv[0]);
 			printf("  default: palera1n boot chain (iOS 15.0+)\n");
 			printf("  --legacy: checkra1n 0.12.4b boot chain (iOS 12.0 - 14.8.1)\n");
 			printf("  --legacy-verbose: same as --legacy with verbose boot (-v)\n");
+			printf("  --driver-check: Windows-only driver/PnP preflight; never starts exploit/boot USB I/O\n");
 			return EXIT_FAILURE;
 		}
 	}
@@ -1562,17 +1871,45 @@ int main(int argc, char **argv) {
 	LOG_INFO("full log is written to %s next to the exe", MYJB_LOG_NAME);
 
 #ifdef _WIN32
-	LOG_WARN("Windows: DFU/PongoOS nodes must be bound to libusbK. One-time fix (Administrator): tools\\fix_driver.cmd -- installs the winra1n_mobile_device package so Windows auto-binds libusbK to 05AC:1227/1338/4141 (no Zadig needed)");
-	LOG_WARN("Fallback: Zadig -> Replace Driver -> libusbK. WinUSB cannot reset the device and UsbDk cannot cancel transfers; without libusbK checkm8 hangs after stage 1");
+	LOG_INFO("Windows driver guard enabled: DFU/PongoOS target nodes must report Started + libusbK; wrong or unavailable PnP state stops before USB exploit/boot I/O");
+	LOG_INFO("Repair path: WinRain USB Monitor 2.2 -> Driver diagnostics -> Install / Repair libusbK; keep Start auto-bind watcher active across DFU -> PongoOS");
+	if(driver_check_mode) {
+		int rc = windows_driver_check_only();
+		myjb_log_exit(rc);
+		pause_if_own_console();
+		return rc;
+	}
+#else
+	if(driver_check_mode) {
+		LOG_ERROR("--driver-check is available only on Windows builds.");
+		myjb_log_exit(EXIT_FAILURE);
+		return EXIT_FAILURE;
+	}
 #endif
 
 	usb_handle_t handle;
 	usb_timeout = 5;
 	usb_abort_timeout_min = 0;
 
+#ifdef _WIN32
+	if(!windows_require_libusbk_if_present(DFU_MODE_PID, "startup DFU")) {
+		LOG_ERROR("Driver preflight failed. No exploit stage was started.");
+		myjb_log_exit(EXIT_FAILURE);
+		pause_if_own_console();
+		return EXIT_FAILURE;
+	}
+#endif
+
 	LOG_INFO("Waiting for DFU mode device...");
 	if(!gaster_checkm8(&handle)) {
-		LOG_ERROR("checkm8 failed");
+#ifdef _WIN32
+		if(windows_driver_guard_blocked) {
+			LOG_ERROR("Stopped by the Windows driver guard before exploit USB I/O could continue.");
+		} else
+#endif
+		{
+			LOG_ERROR("checkm8 failed");
+		}
 		myjb_log_exit(EXIT_FAILURE);
 #if defined(_WIN32) || defined(WIN32)
 		pause_if_own_console();
@@ -1581,7 +1918,21 @@ int main(int argc, char **argv) {
 	}
 
 	sleep_ms(3000);
-	checkm8_boot_pongo(&handle);
+	if(!checkm8_boot_pongo(&handle)) {
+#ifdef _WIN32
+		if(windows_driver_guard_blocked) {
+			LOG_ERROR("Stopped by the Windows driver guard during the DFU/PongoOS transition; boot USB I/O did not continue on the wrong binding.");
+		} else
+#endif
+		{
+			LOG_ERROR("PongoOS upload could not start because the DFU USB connection is unavailable");
+		}
+		myjb_log_exit(EXIT_FAILURE);
+#if defined(_WIN32) || defined(WIN32)
+		pause_if_own_console();
+#endif
+		return EXIT_FAILURE;
+	}
 
 	if(legacy_mode ? !pongo_run_legacy(&handle, verbose_boot) : !pongo_run_palera1n(&handle)) {
 		LOG_ERROR("Boot chain was not sent completely (see the error above); the device is still sitting in PongoOS. Re-enter DFU and run the tool again");

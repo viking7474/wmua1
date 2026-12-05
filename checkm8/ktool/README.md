@@ -15,8 +15,9 @@ Khác biệt so với openra1n gốc:
 
 - [x] checkm8 (gaster) + boot PongoOS + chuỗi palera1n trong 1 binary
 - [x] Chuỗi legacy checkra1n 0.12.4b (`--legacy`) — đã jailbreak thành công trên máy iOS 12–14
-- [x] Windows driver auto-bind (`tools\fix_driver.cmd` + kit `winra1n_mobile_device.inf`) —
-      libusbK cho 1227/1338/4141, hết treo "Waiting for PongoOS device", không cần Zadig
+- [x] Windows driver guard + repair — USB Monitor 2.2 nhúng package libusbK,
+      có nút Install / Repair + auto-bind watcher cho 1227/1338/4141; CLI đọc driver
+      PnP thực tế và từ chối chạy I/O nếu target vẫn là WINUSB/driver khác
 - [ ] myJB stage trong legacy ramdisk (v1: fakefs) — nguồn `stage/`, build CI
       `build-stage.yml`; cách thay trực tiếp `/payload` phá bước cài rootfs
       (xem mục Payloads), hướng mới: hook `/pstage0`
@@ -26,35 +27,37 @@ Khác biệt so với openra1n gốc:
 ## Usage (Windows)
 
 0. Đưa thiết bị vào **DFU**.
-1. **Driver (bắt buộc, mỗi máy Windows chỉ làm 1 lần):** cả node DFU `05AC:1227`
-   lẫn node PongoOS `05AC:4141` phải được bind **libusbK**.
-   - Cách chuẩn (tự động, khuyến nghị) — driver kit trích từ WinRa1n 2.1:
-     ```bat
-     powershell -ExecutionPolicy Bypass -File tools\extract_driver_kit.ps1
-     tools\fix_driver.cmd   :: script tự xin quyền Admin
-     ```
-     Kit `driver_kit\` chứa `libusbK\winra1n_mobile_device.inf` — sau khi cài,
-     Windows **tự bind libusbK cho 05AC:1227/1338/4141 ở mọi lần enumerate**
-     (không phụ thuộc cổng USB, sống qua reboot, không cần Zadig). Nguyên nhân
-     + bằng chứng phân tích: `../../WinRa1n2.1_analysis.md` mục 12.
-   - Fallback thủ công: Zadig → "Apple Mobile Device (DFU Mode)" (05AC 1227)
-     → **libusbK** → Replace Driver; node PongoOS làm tương tự khi tool đang chờ
-     (mẹo ở bước 3).
-   - WinUSB **không đủ** (không reset được device → treo ở heap spray).
-     UsbDk **không dùng được** (libusb 1.0.27 thiếu `cancel_transfer` → đứng im
-     ngay sau "Setting up the exploit").
-2. Chạy `myjb_ktool.exe` — tool tự chạy checkm8, boot PongoOS, và gửi chuỗi boot palera1n.
+1. **Driver (bắt buộc):** mở `WinRain.UsbMonitor.exe` 2.2 → **Driver diagnostics**.
+   Cả DFU `05AC:1227` và PongoOS `05AC:4141` phải báo **libusbK**.
+   - Nếu DFU đang là `WINUSB`/Apple INF, bấm **Install / Repair libusbK** và chấp
+     nhận UAC. Monitor nhúng sẵn INF/CAT + toàn bộ file libusbK amd64/x86 + cert,
+     nên không cần driver kit rời cho luồng bình thường.
+   - Trước khi chạy CLI, bấm **Start auto-bind watcher** và giữ Monitor mở. Watcher
+     chỉ theo dõi `05AC:1227/1338/4141`; nếu Windows bind PongoOS sang driver khác
+     lúc re-enumerate, helper elevated force-bind libusbK.
+   - Normal `05AC:12A8` và Recovery `05AC:1281` không bị repair helper target.
+   - Fallback cho debug repo: `tools\fix_driver.cmd` hoặc
+     `tools\force_driver_bind.ps1 -Watch`; Zadig vẫn là fallback thủ công.
+2. Có thể kiểm tra độc lập trước khi chạy bằng `myjb_ktool.exe --driver-check`.
+   Lệnh này chỉ đọc PnP: nếu có target 1227/1338/4141 thì yêu cầu **Started +
+   problem=0 + libusbK**, in service/INF/provider/class và thoát; nó không bắt đầu
+   exploit/boot USB I/O. Sau đó chạy `myjb_ktool.exe` bình thường. Trên Windows,
+   CLI vẫn tự kiểm tra binding PnP trước mọi đường I/O: nếu target hiện có không
+   báo libusbK (ví dụ service `WINUSB`, Apple INF), hoặc PnP status không xác định,
+   CLI **fail-closed** và dừng. Khi chờ
+   PongoOS, CLI cũng kiểm tra PnP kể cả khi libusb chưa enumerate được node; nếu 4141
+   bind sai, nó cho auto-bind watcher tối đa 5 giây để sửa rồi mới tiếp tục hoặc dừng.
+   Nếu libusb mở được node trong một race nhưng PnP binding chưa được xác nhận, CLI
+   đóng handle ngay và không gọi `libusb_set_configuration`/callback exploit.
    - iOS 15+: chạy mặc định (palera1n boot).
    - iOS 12.0–14.8.1: chạy `myjb_ktool.exe --legacy` (checkra1n 0.12.4b boot);
      thêm `-L`/`--legacy-verbose` nếu cần verbose boot (màn hình hiện log -v).
      Máy clean sẽ tự boot vào loader checkra1n trên ramdisk (mở app "checkra1n"
      để cài bootstrap/Sileo như bình thường).
-3. Thiết bị re-enumerate "Pongo USB Device" (05AC 4141). Nếu đã cài driver kit ở
-   bước 1 thì libusbK tự bind — không cần làm gì thêm.
-   - Fallback (chưa cài kit): khi tool đang ở "Waiting for PongoOS device", mở
-     Zadig → "Pongo USB Device" → Replace Driver → libusbK; tool đang chờ sẽ tự
-     mở được thiết bị ngay, không phải chạy lại từ đầu. Khi phát hiện node bị
-     bind sai driver, tool in gợi ý chạy `tools\fix_driver.cmd`.
+3. Thiết bị re-enumerate "Pongo USB Device" (05AC 4141). USB Monitor auto-bind
+   watcher nên chuyển node sang libusbK nếu Windows chọn driver khác. CLI không còn
+   chờ vô hạn khi Windows đã thấy PongoOS nhưng binding sai; sau thời gian grace 5s
+   nó dừng với chẩn đoán driver rõ ràng.
 4. Thiết bị boot vào jailbreak (palera1n rootless `/var/jb`, hoặc checkra1n loader
    với `--legacy`). Cài bootstrap như bình thường.
 
@@ -65,12 +68,16 @@ Khác biệt so với openra1n gốc:
 Windows chỉ cho user-mode mở raw USB khi node được bind driver `libusbK`/`WinUSB`.
 Gói `winra1n_mobile_device.inf` (trích từ driver pack của WinRa1n 2.1) khai báo
 đúng 3 hardware ID — `USB\VID_05AC&PID_1227` (DFU), `...PID_1338` và `...PID_4141`
-(PongoOS). Sau khi cài vào DriverStore (máy-wide), Windows **tự gán libusbK** cho
-các node này ở mỗi lần enumerate → tool không còn kẹt ở
-"Waiting for PongoOS device (USB PID 0x4141)".
+(PongoOS). Package được thêm vào DriverStore (máy-wide), nhưng trên máy có Apple driver
+rank cao hơn thì chỉ thêm package **không đảm bảo** node hiện tại sẽ đổi sang libusbK.
+`tools\fix_driver.cmd` vì vậy gọi thêm `tools\force_driver_bind.ps1`, dùng API
+Windows `UpdateDriverForPlugAndPlayDevices` với cờ FORCE cho đúng ba hardware ID.
+Tùy chọn `-Watch` tiếp tục kiểm tra khi node DFU/PongoOS re-enumerate và chỉ ép lại
+nếu binding đang hoạt động không còn được báo là libusbK.
 
-- Kiểm tra: `Get-PnpDevice | Where-Object { $_.InstanceId -match 'VID_05AC' }`
-  → node 4141 kỳ vọng Class `libusbk devices`, FriendlyName `WinRa1n Mobile Device`.
+- Kiểm tra ưu tiên: USB Monitor 2.2 → Active drivers. Target node kỳ vọng
+  Class/Service/Provider báo libusbK và PnP status Started. CLI dùng cùng nguyên tắc
+  preflight và không coi `Started + WINUSB` là trạng thái hợp lệ.
 - Gỡ kit khi cần: `pnputil /enum-drivers` để lấy tên `oemXX.inf`, rồi
   `pnputil /delete-driver oemXX.inf /uninstall`.
 - Chi tiết phân tích (offset ZIP, nội dung INF, cert tự ký, quy trình WinRa1n):
@@ -132,6 +139,8 @@ không commit binary vào release công khai (xem `Checkm8_myJB_Integration.md` 
 
 - Code: [openra1n](https://github.com/mineek/openra1n) / [gaster](https://github.com/0x7ff/gaster) — Apache-2.0
 - Payloads: [palera1n team](https://github.com/palera1n), [ra1npoc15](https://github.com/kok3shidoll/ra1npoc) — xem mục payloads
-- Driver kit (`tools\extract_driver_kit.ps1` → `driver_kit\`): [libwdi](https://github.com/pbatard/libwdi) + libusbK (LGPL),
-  trích xuất từ driver pack của WinRa1n 2.1 khi chạy script — binary không commit vào repo
+- Driver package nhúng trong USB Monitor 2.2: libusbK/libwdi-derived INF/CAT + driver files
+  (LGPL / upstream attribution preserved), trích nguyên vẹn từ driver pack WinRa1n 2.1;
+  Apple driver files trong pack gốc không được nhúng vào Monitor. Các script extract/fix
+  vẫn giữ làm fallback cho developer/troubleshooting.
 - [checkra1n](https://checkra.in/) — bootROM exploit / KPF
