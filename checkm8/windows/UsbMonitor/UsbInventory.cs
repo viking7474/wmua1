@@ -7,7 +7,8 @@ namespace WinRain.UsbMonitor;
 
 internal sealed record UsbDevice(
     string InstanceId, string Vid, string Pid, string Name,
-    string DriverService, string DeviceClass, string Status, uint? ProblemCode)
+    string DriverService, string DeviceClass, string Status, uint? ProblemCode,
+    DriverMetadata? Metadata = null)
 {
     internal bool IsApple => Vid.Equals("05AC", StringComparison.OrdinalIgnoreCase);
     internal string Kind => InstanceId.Contains("&MI_", StringComparison.OrdinalIgnoreCase)
@@ -31,6 +32,7 @@ internal sealed record UsbDevice(
         _ => "PnP status unavailable"
     };
     internal string State => $"{Status}; driver={DriverService}; class={DeviceClass}; problem={ProblemCode?.ToString() ?? "unknown"}"
+        + (Metadata == null ? "" : $"; {Metadata.Summary}")
         + (Warning.Length > 0 ? $"; warning={Warning}" : "");
 }
 
@@ -48,6 +50,9 @@ internal static class UsbInventory
     private const int ErrorNotFound = 1168;
     private const uint DnStarted = 0x8;
     private const uint DnHasProblem = 0x400;
+    private const uint DevpropTypeString = 0x12;
+    private const uint DevpropTypeFiletime = 0x10;
+    private static readonly Guid DriverPropertySet = new("a8b865dd-2e3d-4094-ad97-e593a70c75d6");
 
     private static readonly Regex VidPid = new(
         @"^USB\\VID_([0-9A-F]{4})&PID_([0-9A-F]{4})",
@@ -92,7 +97,8 @@ internal static class UsbInventory
 
                 result[id] = new UsbDevice(
                     id, match.Groups[1].Value.ToUpperInvariant(), match.Groups[2].Value.ToUpperInvariant(),
-                    name, service, deviceClass, status, cr == 0 ? problem : null);
+                    name, service, deviceClass, status, cr == 0 ? problem : null,
+                    ReadDriverMetadata(set, ref data));
             }
         }
         finally
@@ -147,6 +153,62 @@ internal static class UsbInventory
         string value = Encoding.Unicode.GetString(buffer, 0, length).TrimEnd('\0');
         return string.IsNullOrWhiteSpace(value) ? null : value;
     }
+
+    // Optional metadata is read from the current devnode. Failure to retrieve
+    // a property (including a disconnect race) is "unknown", not an unplug.
+    private static DriverMetadata ReadDriverMetadata(IntPtr set, ref SpDevinfoData data)
+    {
+        string? inf = ReadDriverString(set, ref data, 5);       // DEVPKEY_Device_DriverInfPath
+        string? provider = ReadDriverString(set, ref data, 9);  // DEVPKEY_Device_DriverProvider
+        string? version = ReadDriverString(set, ref data, 3);   // DEVPKEY_Device_DriverVersion
+        var dateBytes = ReadDriverProperty(set, ref data, 2, DevpropTypeFiletime);
+        string? date = null;
+        if (dateBytes is { Length: 8 })
+        {
+            try { date = DateTime.FromFileTimeUtc(BitConverter.ToInt64(dateBytes)).ToString("yyyy-MM-dd"); }
+            catch (ArgumentOutOfRangeException) { }
+        }
+        return new DriverMetadata(inf, provider, version, date);
+    }
+
+    private static string? ReadDriverString(IntPtr set, ref SpDevinfoData data, uint pid)
+    {
+        byte[]? bytes = ReadDriverProperty(set, ref data, pid, DevpropTypeString);
+        if (bytes == null || bytes.Length % 2 != 0) return null;
+        string value = Encoding.Unicode.GetString(bytes).TrimEnd('\0');
+        return string.IsNullOrWhiteSpace(value) ? null : value;
+    }
+
+    private static byte[]? ReadDriverProperty(IntPtr set, ref SpDevinfoData data, uint pid, uint expectedType)
+    {
+        var key = new Devpropkey { FormatId = DriverPropertySet, PropertyId = pid };
+        byte[] buffer = new byte[512];
+        bool ok = SetupDiGetDevicePropertyW(set, ref data, ref key, out uint type,
+            buffer, (uint)buffer.Length, out uint required, 0);
+        if (!ok)
+        {
+            if (Marshal.GetLastWin32Error() != ErrorInsufficientBuffer || required == 0 || required > 65536)
+                return null;
+            buffer = new byte[(int)required];
+            ok = SetupDiGetDevicePropertyW(set, ref data, ref key, out type,
+                buffer, (uint)buffer.Length, out required, 0);
+        }
+        return ok && type == expectedType && required > 0 && required <= (uint)buffer.Length
+            ? buffer[..(int)required] : null;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Devpropkey
+    {
+        public Guid FormatId;
+        public uint PropertyId;
+    }
+
+    [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetupDiGetDevicePropertyW(IntPtr set, ref SpDevinfoData data,
+        ref Devpropkey key, out uint propertyType, [Out] byte[] buffer, uint size,
+        out uint required, uint flags);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct SpDevinfoData

@@ -8,6 +8,7 @@ internal sealed record UsbObservation(UsbDevice Device, string Tag, DateTimeOffs
 internal sealed class UsbTracker
 {
     private readonly Dictionary<string, string> _tags = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, UsbDevice> _lastObserved = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, UsbObservation> _current = new(StringComparer.OrdinalIgnoreCase);
 
     internal IReadOnlyCollection<UsbObservation> Current => _current.Values;
@@ -44,6 +45,17 @@ internal sealed class UsbTracker
             }
             else if (old!.Device != device)
                 messages.Add($"CHANGED {tag} {device.Label}: {old.Device.State} -> {device.State}");
+
+            if (_lastObserved.TryGetValue(key, out var previous))
+            {
+                var differences = DriverDiff.Compare(previous, device);
+                if (differences.Count > 0)
+                    messages.Add($"DRIVER OBSERVATION {tag} {device.Vid}:{device.Pid}"
+                        + (!existed ? " (same PnP instance reappeared)" : "")
+                        + (scanGap ? " (scan gap)" : "")
+                        + ": " + string.Join("; ", differences));
+            }
+            _lastObserved[key] = device;
         }
 
         string before = AppleModes;

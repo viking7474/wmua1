@@ -16,7 +16,7 @@ internal static class Program
             try
             {
                 SelfTest();
-                report = "PASS: mode labels, PnP observations, scan gaps, CLI timeline and SetupAPI smoke test.";
+                report = "PASS: mode labels, PnP observations, driver metadata/diffs, snapshots, SetupAPI history parser, CLI timeline and SetupAPI smoke test.";
             }
             catch (Exception ex)
             {
@@ -102,6 +102,8 @@ internal static class Program
         Require(capped.TotalLines == CliLogReader.MaxLines + 1 &&
             capped.Entries.Count == CliLogReader.MaxLines, "bounded import");
 
+        DriverDiagnosticsSelfTest.Run();
+
         // Smoke test: read-only SetupAPI enumeration, no phone required.
         _ = UsbInventory.Read();
     }
@@ -119,6 +121,12 @@ internal sealed class MonitorForm : Form
     private readonly Label _scanStatus = MakeLabel();
     private readonly Label _importStatus = MakeLabel();
     private readonly Label _timelineTitle = MakeLabel();
+    private readonly DriverDiagnosticsPanel _drivers = new();
+    private readonly CheckBox _autoCli = new()
+    {
+        Text = "Auto reload CLI (5s)", AutoSize = true, Enabled = false
+    };
+    private readonly System.Windows.Forms.Timer _cliPoll = new() { Interval = 5000 };
     private readonly CheckBox _appleOnly = new() { Text = "Apple devices only", Checked = true, AutoSize = true };
     private readonly Button _refresh = new() { Text = "Refresh", AutoSize = true };
     private readonly Button _mark = new() { Text = "Mark issue", AutoSize = true };
@@ -163,7 +171,7 @@ internal sealed class MonitorForm : Form
 
     internal MonitorForm()
     {
-        Text = "WinRain USB Monitor 2.0";
+        Text = "WinRain USB Monitor 2.1";
         MinimumSize = new Size(980, 600);
         Size = new Size(1370, 850);
         StartPosition = FormStartPosition.CenterScreen;
@@ -195,7 +203,7 @@ internal sealed class MonitorForm : Form
         imports.Controls.AddRange(new Control[]
         {
             new Label { Text = "CLI first timestamp date (local):", AutoSize = true, Margin = new Padding(3, 8, 3, 3) },
-            _cliDate, _import, _reload, _clear, _includeCli
+            _cliDate, _import, _reload, _clear, _autoCli, _includeCli
         });
         layout.Controls.Add(imports, 0, 4);
         layout.Controls.Add(_importStatus, 0, 5);
@@ -217,7 +225,13 @@ internal sealed class MonitorForm : Form
         layout.Controls.Add(_timelineTitle, 0, 7);
         layout.Controls.Add(_log, 0, 8);
         layout.Controls.Add(_scanStatus, 0, 9);
-        Controls.Add(layout);
+        var tabs = new TabControl { Dock = DockStyle.Fill };
+        var monitorPage = new TabPage("USB timeline");
+        monitorPage.Controls.Add(layout);
+        var driversPage = new TabPage("Driver diagnostics");
+        driversPage.Controls.Add(_drivers);
+        tabs.TabPages.AddRange(new[] { monitorPage, driversPage });
+        Controls.Add(tabs);
 
         _summary.Text = "Waiting for first Windows PnP scan...";
         _warnings.Text = "First seen is the monitor's observation time, not the actual attachment time.";
@@ -240,6 +254,7 @@ internal sealed class MonitorForm : Form
             _cli = null;
             _cliPath = null;
             _includeCli.Checked = false;
+            _autoCli.Checked = false;
             _importStatus.Text = "No CLI log imported.";
             UpdateImportControls();
             RenderTimeline();
@@ -247,9 +262,22 @@ internal sealed class MonitorForm : Form
         _cliDate.ValueChanged += (_, _) =>
         {
             if (_cli != null && !_importInProgress)
+            {
+                _autoCli.Checked = false;
                 _importStatus.Text = "Date changed; click Reload log to apply. Current import: " + _cli.Summary;
+            }
         };
         _poll.Tick += async (_, _) => await ScanAsync();
+        _autoCli.CheckedChanged += (_, _) =>
+        {
+            if (_autoCli.Checked && _cliPath != null) _cliPoll.Start();
+            else _cliPoll.Stop();
+        };
+        _cliPoll.Tick += async (_, _) =>
+        {
+            if (_autoCli.Checked && _cliPath is { } path)
+                await LoadCliAsync(path, automatic: true);
+        };
         _debounce.Tick += async (_, _) =>
         {
             _debounce.Stop();
@@ -268,6 +296,7 @@ internal sealed class MonitorForm : Form
             Append("Monitor started. Baseline is not a new connection. Mode labels are based on USB IDs.", "MONITOR");
             RenderTimeline();
             _poll.Start();
+            _drivers.Start();
             await ScanAsync();
         };
     }
@@ -323,6 +352,7 @@ internal sealed class MonitorForm : Form
                     }
                     _scanFailed = true;
                     _lastError = error;
+                    _drivers.UpdateSnapshot(_tracker.Current, _lastSuccess, true);
                     Render();
                     continue;
                 }
@@ -336,6 +366,7 @@ internal sealed class MonitorForm : Form
                 _scanMs = sw.ElapsedMilliseconds;
                 if (recovered) Append("SCAN RECOVERED; continuity across the scan gap is unknown.", "MONITOR", _lastSuccess);
                 var changes = _tracker.Apply(next, _lastSuccess.Value, recovered);
+                _drivers.UpdateSnapshot(_tracker.Current, _lastSuccess, false);
                 foreach (string change in changes) Append(change, "PNP", _lastSuccess);
                 if (first || recovered || changes.Count != 0)
                 {
@@ -368,6 +399,7 @@ internal sealed class MonitorForm : Form
             var row = _grid.Rows[index];
             row.Tag = item.Tag;
             row.Cells[3].ToolTipText = item.FirstSeen.ToString("O") + " (observed, not exact arrival)";
+            row.Cells[6].ToolTipText = device.Metadata?.Summary ?? "Driver metadata unavailable";
             row.Cells[10].ToolTipText = device.Warning;
             if (device.Warning.Length > 0) row.DefaultCellStyle.ForeColor = Color.DarkRed;
             if (item.Tag == selected) _grid.CurrentCell = row.Cells[0];
@@ -419,6 +451,8 @@ internal sealed class MonitorForm : Form
     private async Task ImportAsync()
     {
         if (_importInProgress) return;
+        // Do not let periodic reads race with selection of a different log.
+        _autoCli.Checked = false;
         using var dialog = new OpenFileDialog
         {
             Filter = "Log and text files (*.log;*.txt)|*.log;*.txt|All files (*.*)|*.*",
@@ -429,27 +463,30 @@ internal sealed class MonitorForm : Form
             await LoadCliAsync(dialog.FileName);
     }
 
-    private async Task LoadCliAsync(string path)
+    private async Task LoadCliAsync(string path, bool automatic = false)
     {
         if (_closing || _importInProgress) return;
         _importInProgress = true;
         UpdateImportControls();
-        _importStatus.Text = "Reading a bounded log snapshot...";
+        if (!automatic) _importStatus.Text = "Reading a bounded log snapshot...";
         DateOnly date = DateOnly.FromDateTime(_cliDate.Value);
         try
         {
             CliImport imported = await Task.Run(() => CliLogReader.Read(path, date, TimeZoneInfo.Local));
             if (_closing) return;
+            bool changed = _cli == null || _cli.Summary != imported.Summary ||
+                !_cli.Entries.SequenceEqual(imported.Entries);
             _cli = imported;
             _cliPath = path;
-            _importStatus.Text = Path.GetFileName(path) + " | " + imported.Summary;
-            RenderTimeline();
+            _importStatus.Text = Path.GetFileName(path) + " | " + imported.Summary
+                + $" | Read {DateTime.Now:HH:mm:ss}" + (automatic ? " (auto)" : "");
+            if (changed) RenderTimeline();
         }
         catch (Exception ex)
         {
             if (!_closing)
                 _importStatus.Text = "Import failed: " + ex.Message
-                    + (_cli == null ? "" : " | Previous import retained: " + _cli.Summary);
+                    + (_cli == null ? "" : " | STALE: previous import retained: " + _cli.Summary);
         }
         finally
         {
@@ -465,6 +502,7 @@ internal sealed class MonitorForm : Form
         _reload.Enabled = !_importInProgress && _cliPath != null;
         _clear.Enabled = !_importInProgress && _cli != null;
         _includeCli.Enabled = !_importInProgress && _cli != null;
+        _autoCli.Enabled = !_importInProgress && _cliPath != null;
     }
 
     private void Export()
@@ -478,7 +516,7 @@ internal sealed class MonitorForm : Form
         try
         {
             var report = new StringBuilder();
-            report.AppendLine("WinRain USB Monitor 2.0 - read-only Windows PnP diagnostics");
+            report.AppendLine("WinRain USB Monitor 2.1 - read-only Windows PnP diagnostics");
             report.AppendLine($"Exported: {DateTimeOffset.Now:O}");
             report.AppendLine($"Local time zone: {TimeZoneInfo.Local.Id}");
             report.AppendLine($"Windows version: {Environment.OSVersion.VersionString}");
@@ -498,6 +536,7 @@ internal sealed class MonitorForm : Form
             foreach (string line in Timeline.Format(_history,
                 include ? _cli!.Entries : Array.Empty<TimelineEntry>()))
                 report.AppendLine(line);
+            _drivers.AppendReport(report);
             File.WriteAllText(dialog.FileName, report.ToString(), Encoding.UTF8);
             MessageBox.Show(this, "Diagnostics saved. Review the report before sharing.", "Export complete",
                 MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -511,6 +550,9 @@ internal sealed class MonitorForm : Form
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         _closing = true;
+        _drivers.Stop();
+        _cliPoll.Stop();
+        _cliPoll.Dispose();
         _poll.Stop();
         _debounce.Stop();
         _poll.Dispose();
