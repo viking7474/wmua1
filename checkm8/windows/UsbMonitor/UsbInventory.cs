@@ -12,30 +12,26 @@ internal sealed record UsbDevice(
     internal bool IsApple => Vid.Equals("05AC", StringComparison.OrdinalIgnoreCase);
     internal string Kind => InstanceId.Contains("&MI_", StringComparison.OrdinalIgnoreCase)
         ? "Interface" : "Device";
-    internal string Label => $"{Vid}:{Pid} [{Kind}] {Name}";
-    internal string State => $"{Status}; driver={DriverService}; class={DeviceClass}; problem={ProblemCode?.ToString() ?? "unknown"}";
-}
-
-internal static class UsbChanges
-{
-    // Compare PnP instance identities, not VID/PID (several devices can share them).
-    // Instance IDs are not included in the exported diagnostics.
-    internal static IEnumerable<string> Compare(
-        IReadOnlyDictionary<string, UsbDevice> previous,
-        IReadOnlyDictionary<string, UsbDevice> current)
+    // Labels are based on observed USB IDs, not on a raw device interrogation.
+    internal string Mode => !IsApple ? "Other USB" : Pid switch
     {
-        foreach (var (key, device) in previous.OrderBy(pair => pair.Key))
-            if (!current.ContainsKey(key))
-                yield return $"REMOVED {device.Label}";
-
-        foreach (var (key, device) in current.OrderBy(pair => pair.Key))
-        {
-            if (!previous.TryGetValue(key, out var old))
-                yield return $"ARRIVED {device.Label}: {device.State}";
-            else if (old != device)
-                yield return $"CHANGED {device.Label}: {device.State}";
-        }
-    }
+        "1227" => "DFU",
+        "1281" => "Recovery",
+        "4141" => "PongoOS",
+        _ => "Apple USB (unclassified)"
+    };
+    internal string Label => $"{Vid}:{Pid} [{Mode}; {Kind}] {Name}";
+    internal string Warning => Status switch
+    {
+        "Problem" => $"Windows PnP problem {ProblemCode?.ToString() ?? "unknown"}",
+        "Not started" => "PnP node not started",
+        "Started" when ProblemCode is > 0 => $"PnP problem {ProblemCode}",
+        "Started" when DriverService == "(none reported)" => "No driver service reported",
+        "Started" => "",
+        _ => "PnP status unavailable"
+    };
+    internal string State => $"{Status}; driver={DriverService}; class={DeviceClass}; problem={ProblemCode?.ToString() ?? "unknown"}"
+        + (Warning.Length > 0 ? $"; warning={Warning}" : "");
 }
 
 internal static class UsbInventory

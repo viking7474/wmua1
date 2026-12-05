@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.Text;
 
@@ -10,15 +11,25 @@ internal static class Program
     {
         if (args.Contains("--self-test", StringComparer.Ordinal))
         {
+            int result = 0;
+            string report;
             try
             {
                 SelfTest();
-                return 0;
+                report = "PASS: mode labels, PnP observations, scan gaps, CLI timeline and SetupAPI smoke test.";
             }
-            catch
+            catch (Exception ex)
             {
-                return 1;
+                result = 1;
+                report = "FAIL: " + ex;
             }
+            string? reportPath = Environment.GetEnvironmentVariable("WINRAIN_SELF_TEST_REPORT");
+            if (!string.IsNullOrWhiteSpace(reportPath))
+            {
+                try { File.WriteAllText(reportPath, report + Environment.NewLine, Encoding.UTF8); }
+                catch { return 1; }
+            }
+            return result;
         }
 
         ApplicationConfiguration.Initialize();
@@ -28,46 +39,102 @@ internal static class Program
 
     private static void SelfTest()
     {
-        var sample = new UsbDevice(@"USB\VID_1234&PID_5678\test", "1234", "5678",
+        var sample = new UsbDevice(@"USB\VID_05AC&PID_1227\test", "05AC", "1227",
             "Test device", "testdriver", "USB", "Started", 0);
-        var empty = new Dictionary<string, UsbDevice>(StringComparer.OrdinalIgnoreCase);
-        var attached = new Dictionary<string, UsbDevice>(empty, StringComparer.OrdinalIgnoreCase)
-        {
-            [sample.InstanceId] = sample
-        };
-        var changed = new Dictionary<string, UsbDevice>(attached, StringComparer.OrdinalIgnoreCase)
-        {
-            [sample.InstanceId] = sample with { Status = "Problem", ProblemCode = 10 }
-        };
+        var pongo = sample with { InstanceId = @"USB\VID_05AC&PID_4141\test", Pid = "4141" };
+        var recovery = sample with { Pid = "1281" };
+        Require(sample.Mode == "DFU" && pongo.Mode == "PongoOS" && recovery.Mode == "Recovery", "mode labels");
+        Require((sample with { Pid = "0000" }).Mode == "Apple USB (unclassified)", "unknown Apple ID");
+        Require((sample with { Vid = "1234" }).Mode == "Other USB", "non-Apple ID");
+        var problem = sample with { Status = "Problem", ProblemCode = 10 };
+        Require(problem.Warning.Contains("10") && sample.Warning.Length == 0, "PnP warnings");
+
+        static Dictionary<string, UsbDevice> Snapshot(params UsbDevice[] devices) =>
+            devices.ToDictionary(item => item.InstanceId, StringComparer.OrdinalIgnoreCase);
+
+        var t0 = new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero);
+        var tracker = new UsbTracker();
+        var initial = tracker.Apply(Snapshot(sample), t0, false);
+        Require(initial.Any(line => line.StartsWith("BASELINE ")) &&
+            !initial.Any(line => line.StartsWith("ARRIVED ")), "initial snapshot");
+        Require(!initial.Any(line => line.Contains(sample.InstanceId)), "instance privacy");
+        string tag = tracker.Current.Single().Tag;
+        Require(tracker.Apply(Snapshot(sample), t0.AddSeconds(1), false).Count == 0, "unchanged scan");
+        Require(tracker.Current.Single().FirstSeen == t0, "first observed retained");
+        Require(tracker.Apply(Snapshot(problem), t0.AddSeconds(2), false)
+            .Any(line => line.StartsWith("CHANGED ")), "status change");
+        Require(tracker.Apply(Snapshot(), t0.AddSeconds(3), false)
+            .Any(line => line.StartsWith("REMOVED ")), "disconnect");
+        Require(tracker.Apply(Snapshot(sample), t0.AddSeconds(4), false)
+            .Any(line => line.StartsWith("ARRIVED ")), "reconnect");
+        Require(tracker.Current.Single().Tag == tag &&
+            tracker.Current.Single().FirstSeen == t0.AddSeconds(4), "reconnect identity and time");
         var second = sample with { InstanceId = sample.InstanceId + "2" };
-        var multiple = new Dictionary<string, UsbDevice>(attached, StringComparer.OrdinalIgnoreCase)
+        tracker.Apply(Snapshot(sample, second), t0.AddSeconds(5), false);
+        Require(tracker.Current.Select(item => item.Tag).Distinct().Count() == 2, "identical VID/PID nodes");
+        var transition = tracker.Apply(Snapshot(pongo), t0.AddSeconds(6), false);
+        Require(transition.Any(line => line.StartsWith("APPLE MODES") &&
+            line.Contains("DFU") && line.Contains("PongoOS")), "observed mode set change");
+        var gap = tracker.Apply(Snapshot(pongo), t0.AddSeconds(7), true);
+        Require(gap.Any(line => line.Contains("continuity")) &&
+            tracker.Current.Single().FirstSeen == t0.AddSeconds(7), "scan gap resets observation time");
+
+        var imported = CliLogReader.Parse(
+            "== log ==\n[23:59:59] [INFO] sample\n[00:00:01] [WARN] sample\n[EXIT] test\n",
+            new DateOnly(2026, 1, 1), TimeZoneInfo.Utc);
+        Require(imported.InferredMidnights == 1 && imported.UntimedLines == 2 &&
+            imported.Entries[2].Time == new DateTimeOffset(2026, 1, 2, 0, 0, 1, TimeSpan.Zero),
+            "CLI date rollover");
+        var lines = Timeline.Format(new[]
         {
-            [second.InstanceId] = second
-        };
-        Require(UsbChanges.Compare(empty, attached).Single().StartsWith("ARRIVED "));
-        Require(UsbChanges.Compare(attached, empty).Single().StartsWith("REMOVED "));
-        Require(UsbChanges.Compare(empty, attached).Single().StartsWith("ARRIVED "));
-        Require(UsbChanges.Compare(attached, changed).Single().StartsWith("CHANGED "));
-        Require(UsbChanges.Compare(attached, multiple).Single().StartsWith("ARRIVED "));
-        Require(!UsbChanges.Compare(attached, attached).Any());
-        Require(!UsbChanges.Compare(empty, attached).Single().Contains(sample.InstanceId));
-        // Smoke test: SetupAPI enumeration must succeed even without a connected phone.
+            new TimelineEntry(new DateTimeOffset(2026, 1, 2, 0, 0, 0, TimeSpan.Zero), "PNP", "marker")
+        }, imported.Entries).ToArray();
+        Require(lines[^3].Contains("[CLI]") && lines[^2].Contains("marker") &&
+            lines[^1].Contains("[CLI]") && lines[0].Contains("not placed"), "timeline order");
+        var partial = CliLogReader.Parse("[12:00:00] complete\n[12:00:01] incomplete",
+            new DateOnly(2026, 1, 1), TimeZoneInfo.Utc);
+        Require(partial.PartialLine && partial.Entries.Count == 1, "partial log snapshot");
+        var backward = CliLogReader.Parse("[12:00:01] a\n[12:00:00] b\n[12:00:02] c\n",
+            new DateOnly(2026, 1, 1), TimeZoneInfo.Utc);
+        Require(backward.BackwardClockChanges == 1 && backward.UntimedLines == 2, "clock ambiguity");
+        var capped = CliLogReader.Parse(string.Concat(Enumerable.Repeat("[12:00:00] line\n",
+            CliLogReader.MaxLines + 1)), new DateOnly(2026, 1, 1), TimeZoneInfo.Utc);
+        Require(capped.TotalLines == CliLogReader.MaxLines + 1 &&
+            capped.Entries.Count == CliLogReader.MaxLines, "bounded import");
+
+        // Smoke test: read-only SetupAPI enumeration, no phone required.
         _ = UsbInventory.Read();
     }
 
-    private static void Require(bool condition)
+    private static void Require(bool condition, string name)
     {
-        if (!condition) throw new InvalidOperationException("USB snapshot self-test failed");
+        if (!condition) throw new InvalidOperationException("Self-test failed: " + name);
     }
 }
 
 internal sealed class MonitorForm : Form
 {
-    private readonly Label _summary = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
-    private readonly Label _scanStatus = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
+    private readonly Label _summary = MakeLabel();
+    private readonly Label _warnings = MakeLabel();
+    private readonly Label _scanStatus = MakeLabel();
+    private readonly Label _importStatus = MakeLabel();
+    private readonly Label _timelineTitle = MakeLabel();
     private readonly CheckBox _appleOnly = new() { Text = "Apple devices only", Checked = true, AutoSize = true };
     private readonly Button _refresh = new() { Text = "Refresh", AutoSize = true };
+    private readonly Button _mark = new() { Text = "Mark issue", AutoSize = true };
     private readonly Button _export = new() { Text = "Export diagnostics", AutoSize = true };
+    private readonly Button _import = new() { Text = "Import CLI log...", AutoSize = true };
+    private readonly Button _reload = new() { Text = "Reload log", AutoSize = true, Enabled = false };
+    private readonly Button _clear = new() { Text = "Clear import", AutoSize = true, Enabled = false };
+    private readonly DateTimePicker _cliDate = new()
+    {
+        Format = DateTimePickerFormat.Custom, CustomFormat = "yyyy-MM-dd", Width = 125,
+        Value = DateTime.Today
+    };
+    private readonly CheckBox _includeCli = new()
+    {
+        Text = "Include CLI log in export", AutoSize = true, Enabled = false
+    };
     private readonly DataGridView _grid = new()
     {
         Dock = DockStyle.Fill, ReadOnly = true, AllowUserToAddRows = false,
@@ -78,79 +145,128 @@ internal sealed class MonitorForm : Form
     };
     private readonly TextBox _log = new()
     {
-        Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
+        Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both,
         WordWrap = false, Font = new Font("Consolas", 9F)
     };
     private readonly System.Windows.Forms.Timer _poll = new() { Interval = 2000 };
     private readonly System.Windows.Forms.Timer _debounce = new() { Interval = 300 };
-    private readonly Queue<string> _history = new();
-    private Dictionary<string, UsbDevice> _devices = new(StringComparer.OrdinalIgnoreCase);
-    private bool _scanInProgress;
-    private bool _rescanPending;
-    private bool _closing;
-    private bool _hasSnapshot;
-    private bool _scanFailed;
-    private string? _lastError;
-    private DateTimeOffset? _lastSuccess;
+    private readonly Queue<TimelineEntry> _history = new();
+    private readonly UsbTracker _tracker = new();
+    private bool _scanInProgress, _rescanPending, _closing, _scanFailed, _importInProgress;
+    private string? _lastError, _cliPath;
+    private DateTimeOffset? _lastSuccess, _lastNotification;
+    private long _scanMs;
+    private int _notifications, _historyDropped;
+    private CliImport? _cli;
+
+    private static Label MakeLabel() => new() { Dock = DockStyle.Fill, AutoSize = true };
 
     internal MonitorForm()
     {
-        Text = "WinRain USB Monitor";
-        MinimumSize = new Size(770, 520);
-        Size = new Size(1040, 700);
+        Text = "WinRain USB Monitor 2.0";
+        MinimumSize = new Size(980, 600);
+        Size = new Size(1370, 850);
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Segoe UI", 10F);
         AutoScaleMode = AutoScaleMode.Dpi;
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 7, Padding = new Padding(16) };
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 55));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 10, Padding = new Padding(12)
+        };
+        for (int i = 0; i < 10; i++)
+            layout.RowStyles.Add(i is 6 or 8
+                ? new RowStyle(SizeType.Percent, 50)
+                : new RowStyle(SizeType.AutoSize));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.Controls.Add(new Label
         {
-            Text = "USB connection diagnostics", Dock = DockStyle.Fill,
+            Text = "USB connection diagnostics", AutoSize = true, Dock = DockStyle.Fill,
             Font = new Font("Segoe UI", 17F, FontStyle.Bold)
         }, 0, 0);
         layout.Controls.Add(_summary, 0, 1);
-        var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-        actions.Controls.AddRange(new Control[] { _refresh, _export, _appleOnly });
-        layout.Controls.Add(actions, 0, 2);
+        layout.Controls.Add(_warnings, 0, 2);
 
-        foreach (var (name, weight) in new[]
+        var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true };
+        actions.Controls.AddRange(new Control[] { _refresh, _mark, _export, _appleOnly });
+        layout.Controls.Add(actions, 0, 3);
+
+        var imports = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true };
+        imports.Controls.AddRange(new Control[]
         {
-            ("VID:PID", 15F), ("Node", 13F), ("Device name", 30F), ("Driver service", 21F),
-            ("Class", 18F), ("PnP status", 20F), ("Problem", 10F)
+            new Label { Text = "CLI first timestamp date (local):", AutoSize = true, Margin = new Padding(3, 8, 3, 3) },
+            _cliDate, _import, _reload, _clear, _includeCli
+        });
+        layout.Controls.Add(imports, 0, 4);
+        layout.Controls.Add(_importStatus, 0, 5);
+
+        foreach (var (name, weight, minimum) in new[]
+        {
+            ("Node ID", 9F, 56), ("VID:PID", 12F, 80), ("Mode", 18F, 100),
+            ("First seen", 16F, 100), ("Type", 10F, 64), ("Device name", 25F, 110),
+            ("Driver service", 18F, 92), ("Class", 15F, 70), ("PnP status", 16F, 84),
+            ("Problem", 9F, 60), ("Warning", 24F, 130)
         })
         {
             int index = _grid.Columns.Add(name, name);
             _grid.Columns[index].FillWeight = weight;
+            _grid.Columns[index].MinimumWidth = minimum;
             _grid.Columns[index].SortMode = DataGridViewColumnSortMode.NotSortable;
         }
-
-        layout.Controls.Add(_grid, 0, 3);
-        layout.Controls.Add(new Label { Text = "Connection events", Dock = DockStyle.Fill }, 0, 4);
-        layout.Controls.Add(_log, 0, 5);
-        layout.Controls.Add(_scanStatus, 0, 6);
+        layout.Controls.Add(_grid, 0, 6);
+        layout.Controls.Add(_timelineTitle, 0, 7);
+        layout.Controls.Add(_log, 0, 8);
+        layout.Controls.Add(_scanStatus, 0, 9);
         Controls.Add(layout);
 
         _summary.Text = "Waiting for first Windows PnP scan...";
+        _warnings.Text = "First seen is the monitor's observation time, not the actual attachment time.";
         _scanStatus.Text = "Read-only monitor | PnP presence is not a libusb access test.";
+        _importStatus.Text = "No CLI log imported. Choose the local date of its first timestamp before importing.";
+        _timelineTitle.Text = "Connection timeline (all USB nodes)";
         _refresh.Click += async (_, _) => await ScanAsync();
+        _mark.Click += (_, _) =>
+        {
+            Append("USER MARK: Issue observed | " + (_tracker.HasSnapshot ? _tracker.AppleModes : "no snapshot")
+                + (_scanFailed ? " | snapshot stale" : ""), "MARK");
+            RenderTimeline();
+        };
         _export.Click += (_, _) => Export();
         _appleOnly.CheckedChanged += (_, _) => Render();
+        _import.Click += async (_, _) => await ImportAsync();
+        _reload.Click += async (_, _) => { if (_cliPath is { } path) await LoadCliAsync(path); };
+        _clear.Click += (_, _) =>
+        {
+            _cli = null;
+            _cliPath = null;
+            _includeCli.Checked = false;
+            _importStatus.Text = "No CLI log imported.";
+            UpdateImportControls();
+            RenderTimeline();
+        };
+        _cliDate.ValueChanged += (_, _) =>
+        {
+            if (_cli != null && !_importInProgress)
+                _importStatus.Text = "Date changed; click Reload log to apply. Current import: " + _cli.Summary;
+        };
         _poll.Tick += async (_, _) => await ScanAsync();
         _debounce.Tick += async (_, _) =>
         {
             _debounce.Stop();
+            int count = _notifications;
+            _notifications = 0;
+            if (count > 0)
+            {
+                Append($"Windows device-change notification(s): {count} (generic, not attributed to a node)",
+                    "PNP", _lastNotification);
+                RenderTimeline();
+            }
             await ScanAsync();
         };
         Shown += async (_, _) =>
         {
-            Append("Monitor started. Only currently present USB VID/PID nodes are listed.");
+            Append("Monitor started. Baseline is not a new connection. Mode labels are based on USB IDs.", "MONITOR");
+            RenderTimeline();
             _poll.Start();
             await ScanAsync();
         };
@@ -162,11 +278,13 @@ internal sealed class MonitorForm : Form
         const int DbtDevnodesChanged = 0x0007;
         const int DbtDeviceArrival = 0x8000;
         const int DbtDeviceRemoveComplete = 0x8004;
-        if (m.Msg == WmDeviceChange && !_closing)
+        if (m.Msg == WmDeviceChange && !_closing && _debounce != null)
         {
             long code = m.WParam.ToInt64();
             if (code is DbtDevnodesChanged or DbtDeviceArrival or DbtDeviceRemoveComplete)
             {
+                _notifications++;
+                _lastNotification = DateTimeOffset.Now;
                 _debounce.Stop();
                 _debounce.Start();
             }
@@ -189,6 +307,7 @@ internal sealed class MonitorForm : Form
             {
                 _rescanPending = false;
                 Dictionary<string, UsbDevice> next;
+                var sw = Stopwatch.StartNew();
                 try
                 {
                     next = await Task.Run(UsbInventory.Read);
@@ -198,7 +317,10 @@ internal sealed class MonitorForm : Form
                     if (_closing) return;
                     string error = ex.Message;
                     if (!_scanFailed || error != _lastError)
-                        Append("SCAN ERROR: " + error + " (last good snapshot retained)");
+                    {
+                        Append("SCAN ERROR: " + error + " (last good snapshot retained)", "MONITOR");
+                        RenderTimeline();
+                    }
                     _scanFailed = true;
                     _lastError = error;
                     Render();
@@ -207,17 +329,18 @@ internal sealed class MonitorForm : Form
 
                 if (_closing) return;
                 bool recovered = _scanFailed;
+                bool first = !_tracker.HasSnapshot;
                 _scanFailed = false;
                 _lastError = null;
                 _lastSuccess = DateTimeOffset.Now;
-                var changes = UsbChanges.Compare(_devices, next).ToArray();
-                foreach (string change in changes) Append(change);
-                if (recovered) Append("SCAN RECOVERED");
-                if (!_hasSnapshot || recovered || changes.Length != 0)
+                _scanMs = sw.ElapsedMilliseconds;
+                if (recovered) Append("SCAN RECOVERED; continuity across the scan gap is unknown.", "MONITOR", _lastSuccess);
+                var changes = _tracker.Apply(next, _lastSuccess.Value, recovered);
+                foreach (string change in changes) Append(change, "PNP", _lastSuccess);
+                if (first || recovered || changes.Count != 0)
                 {
-                    _devices = next;
-                    _hasSnapshot = true;
                     Render();
+                    RenderTimeline();
                 }
                 UpdateScanStatus();
             } while (_rescanPending && !_closing);
@@ -225,24 +348,40 @@ internal sealed class MonitorForm : Form
         finally { _scanInProgress = false; }
     }
 
-    private IEnumerable<UsbDevice> VisibleDevices() => _devices.Values
-        .Where(device => !_appleOnly.Checked || device.IsApple)
-        .OrderBy(device => device.Vid).ThenBy(device => device.Pid).ThenBy(device => device.Kind)
-        .ThenBy(device => device.Name);
+    private IEnumerable<UsbObservation> VisibleDevices() => _tracker.Current
+        .Where(item => !_appleOnly.Checked || item.Device.IsApple)
+        .OrderBy(item => item.Device.Vid).ThenBy(item => item.Device.Pid)
+        .ThenBy(item => item.Device.Kind).ThenBy(item => item.Tag);
 
     private void Render()
     {
         var visible = VisibleDevices().ToArray();
+        string? selected = _grid.CurrentRow?.Tag as string;
         _grid.Rows.Clear();
-        foreach (UsbDevice device in visible)
-            _grid.Rows.Add($"{device.Vid}:{device.Pid}", device.Kind, device.Name,
+        foreach (UsbObservation item in visible)
+        {
+            UsbDevice device = item.Device;
+            int index = _grid.Rows.Add(item.Tag, $"{device.Vid}:{device.Pid}", device.Mode,
+                item.FirstSeen.ToString("HH:mm:ss.fff"), device.Kind, device.Name,
                 device.DriverService, device.DeviceClass, device.Status,
-                device.ProblemCode?.ToString() ?? "?");
+                device.ProblemCode?.ToString() ?? "?", device.Warning);
+            var row = _grid.Rows[index];
+            row.Tag = item.Tag;
+            row.Cells[3].ToolTipText = item.FirstSeen.ToString("O") + " (observed, not exact arrival)";
+            row.Cells[10].ToolTipText = device.Warning;
+            if (device.Warning.Length > 0) row.DefaultCellStyle.ForeColor = Color.DarkRed;
+            if (item.Tag == selected) _grid.CurrentCell = row.Cells[0];
+        }
 
-        _summary.Text = !_hasSnapshot
+        _summary.Text = !_tracker.HasSnapshot
             ? "No successful scan yet."
-            : $"{visible.Length} shown / {_devices.Count} USB nodes | {_devices.Values.Count(device => device.IsApple)} Apple nodes"
+            : $"{visible.Length} shown / {_tracker.Current.Count} USB nodes | Apple modes: {_tracker.AppleModes}"
               + (_scanFailed ? " | STALE: last good scan" : "");
+        int warningCount = visible.Count(item => item.Device.Warning.Length > 0);
+        _warnings.Text = _scanFailed
+            ? "Warning: snapshot stale; a scan failure is not a disconnect."
+            : $"{warningCount} visible node(s) with PnP warnings. Started does not prove application access.";
+        _warnings.ForeColor = _scanFailed || warningCount > 0 ? Color.DarkRed : SystemColors.ControlText;
         UpdateScanStatus();
     }
 
@@ -250,17 +389,82 @@ internal sealed class MonitorForm : Form
     {
         string time = _lastSuccess?.ToString("HH:mm:ss.fff") ?? "never";
         _scanStatus.Text = _scanFailed
-            ? $"Scan failed | Last successful scan: {time} | See log"
-            : $"Last scan: {time} | Read-only PnP status, not a libusb access test";
+            ? $"Scan failed | Last successful scan: {time} | See timeline"
+            : $"Last scan: {time} ({_scanMs} ms) | Read-only PnP status | First seen = observation time";
     }
 
-    private void Append(string message)
+    private void Append(string message, string source, DateTimeOffset? time = null)
     {
-        _history.Enqueue($"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff zzz}] {message}");
-        while (_history.Count > 1000) _history.Dequeue();
-        _log.Lines = _history.ToArray();
-        _log.SelectionStart = _log.TextLength;
-        _log.ScrollToCaret();
+        _history.Enqueue(new TimelineEntry(time ?? DateTimeOffset.Now, source, message));
+        while (_history.Count > 1000)
+        {
+            _history.Dequeue();
+            _historyDropped++;
+        }
+    }
+
+    private void RenderTimeline()
+    {
+        bool follow = _log.SelectionStart + _log.SelectionLength >= _log.TextLength;
+        int oldSelection = _log.SelectionStart;
+        _timelineTitle.Text = _cli == null
+            ? "Connection timeline (all USB nodes)"
+            : "Combined timeline (all USB nodes + imported CLI; CLI clock has second precision)";
+        _log.Lines = Timeline.Format(_history, _cli?.Entries ?? Array.Empty<TimelineEntry>()).ToArray();
+        _log.SelectionStart = follow ? _log.TextLength : Math.Min(oldSelection, _log.TextLength);
+        _log.SelectionLength = 0;
+        if (follow) _log.ScrollToCaret();
+    }
+
+    private async Task ImportAsync()
+    {
+        if (_importInProgress) return;
+        using var dialog = new OpenFileDialog
+        {
+            Filter = "Log and text files (*.log;*.txt)|*.log;*.txt|All files (*.*)|*.*",
+            FileName = "myjb_ktool.log", InitialDirectory = AppContext.BaseDirectory,
+            CheckFileExists = true
+        };
+        if (dialog.ShowDialog(this) == DialogResult.OK)
+            await LoadCliAsync(dialog.FileName);
+    }
+
+    private async Task LoadCliAsync(string path)
+    {
+        if (_closing || _importInProgress) return;
+        _importInProgress = true;
+        UpdateImportControls();
+        _importStatus.Text = "Reading a bounded log snapshot...";
+        DateOnly date = DateOnly.FromDateTime(_cliDate.Value);
+        try
+        {
+            CliImport imported = await Task.Run(() => CliLogReader.Read(path, date, TimeZoneInfo.Local));
+            if (_closing) return;
+            _cli = imported;
+            _cliPath = path;
+            _importStatus.Text = Path.GetFileName(path) + " | " + imported.Summary;
+            RenderTimeline();
+        }
+        catch (Exception ex)
+        {
+            if (!_closing)
+                _importStatus.Text = "Import failed: " + ex.Message
+                    + (_cli == null ? "" : " | Previous import retained: " + _cli.Summary);
+        }
+        finally
+        {
+            _importInProgress = false;
+            if (!_closing) UpdateImportControls();
+        }
+    }
+
+    private void UpdateImportControls()
+    {
+        _import.Enabled = !_importInProgress;
+        _cliDate.Enabled = !_importInProgress;
+        _reload.Enabled = !_importInProgress && _cliPath != null;
+        _clear.Enabled = !_importInProgress && _cli != null;
+        _includeCli.Enabled = !_importInProgress && _cli != null;
     }
 
     private void Export()
@@ -274,17 +478,29 @@ internal sealed class MonitorForm : Form
         try
         {
             var report = new StringBuilder();
-            report.AppendLine("WinRain USB Monitor - read-only Windows PnP diagnostics");
+            report.AppendLine("WinRain USB Monitor 2.0 - read-only Windows PnP diagnostics");
             report.AppendLine($"Exported: {DateTimeOffset.Now:O}");
-            report.AppendLine($"Last successful scan: {_lastSuccess?.ToString("O") ?? "never"}");
-            report.AppendLine($"Snapshot stale: {_scanFailed || !_hasSnapshot}");
-            report.AppendLine("All USB VID/PID nodes from last successful snapshot (device instance IDs omitted):");
-            foreach (var device in _devices.Values.OrderBy(device => device.Label))
-                report.AppendLine($"{device.Label}: {device.State}");
+            report.AppendLine($"Local time zone: {TimeZoneInfo.Local.Id}");
+            report.AppendLine($"Windows version: {Environment.OSVersion.VersionString}");
+            report.AppendLine($"Last successful scan: {_lastSuccess?.ToString("O") ?? "never"} ({_scanMs} ms)");
+            report.AppendLine($"Snapshot stale: {_scanFailed || !_tracker.HasSnapshot}");
+            if (_lastError != null) report.AppendLine("Last scan error: " + _lastError);
+            report.AppendLine($"Apple modes (observed set, not device correlation): {_tracker.AppleModes}");
+            report.AppendLine("All present USB VID/PID nodes from last successful snapshot (instance IDs omitted):");
+            foreach (var item in _tracker.Current.OrderBy(item => item.Tag))
+                report.AppendLine($"{item.Tag} {item.Device.Label}: {item.Device.State}; first observed={item.FirstSeen:O}");
             report.AppendLine();
-            report.AppendLine("Recent connection events:");
-            foreach (string line in _history) report.AppendLine(line);
+            report.AppendLine($"Timeline (monitor entries retained: {_history.Count}; older entries dropped: {_historyDropped}):");
+            bool include = _cli != null && _includeCli.Checked;
+            report.AppendLine(include
+                ? "Imported CLI log included: " + _cli!.Summary + " | May contain sensitive data. Review before sharing."
+                : "Imported CLI log not included. Select Include CLI log in export to include it.");
+            foreach (string line in Timeline.Format(_history,
+                include ? _cli!.Entries : Array.Empty<TimelineEntry>()))
+                report.AppendLine(line);
             File.WriteAllText(dialog.FileName, report.ToString(), Encoding.UTF8);
+            MessageBox.Show(this, "Diagnostics saved. Review the report before sharing.", "Export complete",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (Exception ex)
         {
