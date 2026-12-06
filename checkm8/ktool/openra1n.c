@@ -56,6 +56,7 @@
 #define EXEC_MAGIC (0x6578656365786563ULL)
 #define MEMC_MAGIC (0x6D656D636D656D63ULL)
 #define USB_MAX_STRING_DESCRIPTOR_IDX (10)
+#define MYJB_KTOOL_VERSION "2.2.1-driver-r2"
 
 #ifndef HAVE_LIBUSB
 #	if TARGET_OS_IPHONE
@@ -147,6 +148,34 @@ static uint16_t cpid;
 static uint32_t payload_dest_armv7;
 static const char *pwnd_str = " YOLO:checkra1n";
 static unsigned usb_timeout, usb_abort_timeout_min;
+
+static bool
+checkm8_supported_cpid(uint16_t value) {
+	switch(value) {
+		case 0x8950: case 0x8955: case 0x8947: case 0x8960:
+		case 0x7000: case 0x7001: case 0x7002:
+		case 0x8000: case 0x8001: case 0x8002: case 0x8003: case 0x8004:
+		case 0x8010: case 0x8011: case 0x8012: case 0x8015:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static bool
+checkm8_parse_pwned_cpid(const char *serial, uint16_t *out_cpid) {
+	const char *marker;
+	unsigned parsed = 0;
+
+	if(serial == NULL || strstr(serial, pwnd_str) == NULL) return false;
+	marker = strstr(serial, "CPID:");
+	if(marker == NULL || sscanf(marker, "CPID:%4x", &parsed) != 1 || parsed > UINT16_MAX) {
+		return false;
+	}
+	if(!checkm8_supported_cpid((uint16_t)parsed)) return false;
+	*out_cpid = (uint16_t)parsed;
+	return true;
+}
 static struct {
 	uint8_t b_len, b_descriptor_type;
 	uint16_t bcd_usb;
@@ -228,6 +257,17 @@ open_device_by_vid_pid(usb_handle_t *handle, bool *fail_logged) {
 
 #ifdef _WIN32
 static bool windows_driver_guard_blocked;
+static bool windows_post_patch_settle;
+
+/* MinGW devpkey.h may declare these DEVPKEYs as external symbols without
+ * supplying definitions to the linker. Keep equivalent read-only property
+ * keys local, matching the Windows DEVPKEY_Device_Driver* format GUID. */
+static const DEVPROPKEY winrain_driver_inf_path_key = {
+	{ 0xa8b865dd, 0x2e3d, 0x4094, { 0xad, 0x97, 0xe5, 0x93, 0xa7, 0x0c, 0x75, 0xd6 } }, 5
+};
+static const DEVPROPKEY winrain_driver_provider_key = {
+	{ 0xa8b865dd, 0x2e3d, 0x4094, { 0xad, 0x97, 0xe5, 0x93, 0xa7, 0x0c, 0x75, 0xd6 } }, 9
+};
 
 typedef struct {
 	bool found;
@@ -322,8 +362,8 @@ windows_get_usb_driver_info(uint16_t pid, windows_usb_driver_info_t *info) {
 		if(info->name[0] == '\0') {
 			windows_read_reg_property(set, &data, SPDRP_DEVICEDESC, info->name, sizeof(info->name));
 		}
-		windows_read_dev_property(set, &data, &DEVPKEY_Device_DriverInfPath, info->inf, sizeof(info->inf));
-		windows_read_dev_property(set, &data, &DEVPKEY_Device_DriverProvider, info->provider, sizeof(info->provider));
+		windows_read_dev_property(set, &data, &winrain_driver_inf_path_key, info->inf, sizeof(info->inf));
+		windows_read_dev_property(set, &data, &winrain_driver_provider_key, info->provider, sizeof(info->provider));
 		found = true;
 		break;
 	}
@@ -535,10 +575,26 @@ wait_usb_handle(usb_handle_t *handle, usb_check_cb_t usb_check_cb, void *arg) {
 			if(!driver_binding_checked) {
 				windows_usb_driver_info_t pnp_info;
 				if(windows_get_usb_driver_info(handle->pid, &pnp_info) && pnp_info.found) {
-					driver_binding_checked = true;
 					if(!windows_validate_target_binding(handle->pid)) {
 						return false;
 					}
+					/* After the final checkm8 trigger, the patched DFU node can report
+					 * Started slightly before libusbK's user-mode open path is ready.
+					 * The captured failure reproduced exactly in that arrival window.
+					 * Settle only this post-patch reconnect, then revalidate PnP before
+					 * calling libusb_open. Earlier exploit-stage reset timing is untouched. */
+					if(windows_post_patch_settle && handle->pid == DFU_MODE_PID) {
+						Sleep(500);
+						if(!windows_get_usb_driver_info(handle->pid, &pnp_info) || !pnp_info.found) {
+							continue;
+						}
+						if(!windows_validate_target_binding(handle->pid)) {
+							return false;
+						}
+						windows_post_patch_settle = false;
+						LOG_DEBUG("post-checkm8 DFU PnP settle complete; attempting libusb reopen");
+					}
+					driver_binding_checked = true;
 				}
 			}
 #endif
@@ -940,10 +996,30 @@ checkm8_check_usb_device(usb_handle_t *handle, void *pwned) {
 
 	if(usb_serial_num != NULL) {
 		static char last_serial[UINT8_MAX];
+		uint16_t pwned_cpid = 0;
 		if(strcmp(last_serial, usb_serial_num) != 0) {
 			snprintf(last_serial, sizeof(last_serial), "%s", usb_serial_num);
 			LOG_INFO("DFU serial: %s", usb_serial_num);
 		}
+
+		/* A freshly started process can attach to an already-pwned DFU device.
+		 * checkra1n's YOLO serial may no longer contain SRTG, so do not depend
+		 * on cpid having been populated by an earlier clean-DFU observation in
+		 * the same process. Recover CPID directly from the serial and skip the
+		 * exploit stages. */
+		if(checkm8_parse_pwned_cpid(usb_serial_num, &pwned_cpid)) {
+			cpid = pwned_cpid;
+			*(bool *)pwned = true;
+			LOG_INFO("DFU is already pwned (YOLO:checkra1n, CPID 0x%04X); skipping checkm8 stages and continuing to PongoOS upload", (unsigned)cpid);
+			free(usb_serial_num);
+			return true;
+		}
+		if(strstr(usb_serial_num, pwnd_str) != NULL) {
+			LOG_ERROR("DFU reports YOLO:checkra1n but CPID could not be parsed/matched to the supported table; refusing to rerun exploit stages on an already-pwned device");
+			free(usb_serial_num);
+			return false;
+		}
+
 		if(strstr(usb_serial_num, " SRTG:[iBoot-1145.3]") != NULL) {
 			cpid = 0x8950;
 			config_large_leak = 659;
@@ -1550,6 +1626,9 @@ gaster_checkm8(usb_handle_t *handle) {
 			} else {
 				LOG_INFO("Right before trigger (this is the real bug setup)");
 				ret = checkm8_stage_patch(handle);
+#ifdef _WIN32
+				if(ret) windows_post_patch_settle = true;
+#endif
 				stage = STAGE_RESET;
 			}
 			if(ret) {
@@ -1868,6 +1947,7 @@ int main(int argc, char **argv) {
 #endif
 
 	LOG_RAINBOW("-=-=- myJB checkm8 tool (openra1n fork) -=-=-");
+	LOG_INFO("ktool version: %s", MYJB_KTOOL_VERSION);
 	LOG_INFO("full log is written to %s next to the exe", MYJB_LOG_NAME);
 
 #ifdef _WIN32

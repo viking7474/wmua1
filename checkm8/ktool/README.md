@@ -49,16 +49,23 @@ Khác biệt so với openra1n gốc:
    bind sai, nó cho auto-bind watcher tối đa 5 giây để sửa rồi mới tiếp tục hoặc dừng.
    Nếu libusb mở được node trong một race nhưng PnP binding chưa được xác nhận, CLI
    đóng handle ngay và không gọi `libusb_set_configuration`/callback exploit.
+   Sau trigger checkm8 cuối trên Windows, CLI cho DFU re-enumerated một cửa sổ settle
+   500 ms sau khi PnP đã báo Started + libusbK, rồi revalidate trước lần `libusb_open`
+   đầu tiên. Timing reset của các exploit stage trước đó không bị thay đổi.
    - iOS 15+: chạy mặc định (palera1n boot).
    - iOS 12.0–14.8.1: chạy `myjb_ktool.exe --legacy` (checkra1n 0.12.4b boot);
      thêm `-L`/`--legacy-verbose` nếu cần verbose boot (màn hình hiện log -v).
      Máy clean sẽ tự boot vào loader checkra1n trên ramdisk (mở app "checkra1n"
      để cài bootstrap/Sileo như bình thường).
-3. Thiết bị re-enumerate "Pongo USB Device" (05AC 4141). USB Monitor auto-bind
+3. Nếu một lần chạy trước đã pwn thành công nhưng lỗi/crash ở reconnect sau trigger,
+   process CLI mới có thể thấy serial DFU chứa `YOLO:checkra1n` nhưng không còn
+   `SRTG`. CLI giờ parse lại CPID từ `CPID:xxxx`, nhận diện trạng thái already-pwned,
+   bỏ qua việc chạy checkm8 lần nữa và đi thẳng sang upload PongoOS.
+4. Thiết bị re-enumerate "Pongo USB Device" (05AC 4141). USB Monitor auto-bind
    watcher nên chuyển node sang libusbK nếu Windows chọn driver khác. CLI không còn
    chờ vô hạn khi Windows đã thấy PongoOS nhưng binding sai; sau thời gian grace 5s
    nó dừng với chẩn đoán driver rõ ràng.
-4. Thiết bị boot vào jailbreak (palera1n rootless `/var/jb`, hoặc checkra1n loader
+5. Thiết bị boot vào jailbreak (palera1n rootless `/var/jb`, hoặc checkra1n loader
    với `--legacy`). Cài bootstrap như bình thường.
 
 > Lưu ý: checkm8 là semi-tethered — mỗi lần reboot phải chạy lại tool.
@@ -96,6 +103,12 @@ báo lỗi để chẩn đoán (đặc biệt với lỗi "tự thoát").
 CI: `.github/workflows/build-checkm8.yml` (windows + linux artifacts),
 `.github/workflows/build-stage.yml` (macOS; build `myjb_stage` arm64 ký ad-hoc
 kèm entitlements — stage chạy trong legacy ramdisk).
+
+Artifact `myjb-ktool-windows` còn chứa `windows-build-info.txt` (Git commit,
+`MYJB_KTOOL_VERSION` trong source và SHA-256 của EXE). Trước khi thử lại,
+giải nén artifact mới, kiểm tra dòng `ktool version: 2.2.1-driver-r2` trong log
+và đối chiếu với `windows-build-info.txt`; bản cũ không có dòng này sẽ không
+chứa phần nhận diện `YOLO:checkra1n`/DFU settle mới.
 
 Local:
 
