@@ -38,11 +38,22 @@ jobs:
           make -C checkm8/ktool LIBUSB=1 WINDOWS_CROSS=1 LIBUSB_MINGW="$PWD/libusb"
           ls -la checkm8/ktool/myjb_ktool.exe
 
+      - name: Record Windows CLI provenance
+        run: |
+          {
+            printf 'git-sha=%s\n' "$GITHUB_SHA"
+            grep '^#define MYJB_KTOOL_VERSION ' checkm8/ktool/openra1n.c
+            sha256sum checkm8/ktool/myjb_ktool.exe
+          } > checkm8/ktool/windows-build-info.txt
+          cat checkm8/ktool/windows-build-info.txt
+
       - name: Upload (windows)
         uses: actions/upload-artifact@v4
         with:
           name: myjb-ktool-windows
-          path: checkm8/ktool/myjb_ktool.exe
+          path: |
+            checkm8/ktool/myjb_ktool.exe
+            checkm8/ktool/windows-build-info.txt
           if-no-files-found: error
 
   usb-monitor-windows:
